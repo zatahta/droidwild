@@ -1,0 +1,14 @@
+# Reports produced by droidwild
+out/
+reports/
+*.log
+droidwild_*.json
+droidwild_*.html
+droidwild_*.csv
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

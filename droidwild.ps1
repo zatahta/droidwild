@@ -1,0 +1,1557 @@
+# droidwild - read-only Android device audit and diagnostics over ADB.
+# Built to check new, used and refurbished Android phones/tablets from
+# Windows (PowerShell 5.1+ / 7+) or macOS/Linux with pwsh installed.
+#
+# No dependencies beyond adb (Android Platform Tools).
+#
+# License: MIT
+
+[CmdletBinding()]
+param(
+    [switch]$Deep,
+    [switch]$Redact,
+    [Alias('o')]
+    [string]$OutputDir = '',
+    [Alias('s')]
+    [string]$Serial = '',
+    [switch]$NoColor,
+    [switch]$Color,
+    [Alias('h')]
+    [switch]$Help,
+    [Alias('V')]
+    [switch]$Version
+)
+
+$ErrorActionPreference = 'Stop'
+$script:AppVersion = '1.0.0'
+$script:AppName = 'droidwild'
+$script:ColorOn = $false
+$script:Adb = ''
+$script:Serial = ''
+$script:DeviceNote = ''
+
+$script:Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$script:GenHuman = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
+$script:GenIso = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+
+# Report records
+$script:SectionOrder = @()
+$script:SectionSeen = @{}
+$script:CurSec = ''
+$script:RecSec = @()
+$script:RecKind = @()
+$script:RecLabel = @()
+$script:RecValue = @()
+
+# Redaction terms
+$script:RedactTerms = @()
+
+# Collected data caches
+$script:Props = ''
+$script:DumpsysBattery = ''
+$script:DumpsysDiskstats = ''
+$script:Meminfo = ''
+$script:Cpuinfo = ''
+$script:CpuPresent = ''
+$script:CpuFreq = ''
+$script:UptimeRaw = ''
+$script:WmSize = ''
+$script:WmDensity = ''
+$script:RefreshRaw = ''
+$script:Getenforce = ''
+$script:DfData = ''
+$script:IpAddr = ''
+$script:IpRoute = ''
+$script:WifiStatus = ''
+$script:PmFeatures = ''
+$script:DevicePolicy = ''
+$script:SettingsAndroidId = ''
+$script:SettingsAdbEnabled = ''
+$script:SettingsDevSettings = ''
+$script:SettingsDeviceName = ''
+$script:LockscreenDisabled = ''
+$script:LockScreenSetting = ''
+$script:GmsVersion = ''
+$script:VendingVersion = ''
+$script:RootCheck = ''
+$script:KernelVersion = ''
+
+# Summary
+$script:SummaryIssues = 0
+$script:SummaryWarnings = 0
+$script:SummaryFindings = @()
+$script:Verdict = ''
+
+# ---------------------------------------------------------------------------
+# Basic helpers
+# ---------------------------------------------------------------------------
+function Fail {
+    param([string]$Message)
+    [Console]::Error.WriteLine("${script:AppName}: $Message")
+    exit 1
+}
+
+function Get-Trim {
+    param([string]$Value)
+    if ($null -eq $Value) { return '' }
+    return $Value.Trim()
+}
+
+function Format-Num {
+    param([double]$Value, [string]$Fmt = '0.0')
+    return $Value.ToString($Fmt, [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Add-Term {
+    param([string]$Term)
+    $t = Get-Trim $Term
+    if ($t.Length -lt 3) { return }
+    if ($t -eq 'null' -or $t -eq 'unknown' -or $t -eq 'N/A') { return }
+    foreach ($existing in $script:RedactTerms) {
+        if ($existing -ceq $t) { return }
+    }
+    $script:RedactTerms += $t
+}
+
+function Get-Kv {
+    param([string]$Text, [string]$Key)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $pattern = '^' + [regex]::Escape($Key) + '\s*[:=]\s*(.*)$'
+    foreach ($rawLine in ($Text -split "`r?`n")) {
+        $line = $rawLine.Trim()
+        $m = [regex]::Match($line, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    }
+    return ''
+}
+
+function Get-Lines {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return @() }
+    return @($Text -split "`r?`n")
+}
+
+function Join-Lines {
+    param([string[]]$Lines)
+    $items = @()
+    foreach ($l in @($Lines)) {
+        if ($null -eq $l) { continue }
+        $t = ([string]$l).Trim()
+        if ($t.Length -gt 0) { $items += $t }
+    }
+    if ($items.Count -eq 0) { return '' }
+    return ($items -join ', ')
+}
+
+function Get-CountNonEmpty {
+    param([string]$Text)
+    $n = 0
+    foreach ($l in (Get-Lines $Text)) {
+        if ($l.Trim().Length -gt 0) { $n++ }
+    }
+    return $n
+}
+
+# ---------------------------------------------------------------------------
+# Report record helpers
+# ---------------------------------------------------------------------------
+function Add-Section {
+    param([string]$Title)
+    $script:CurSec = $Title
+    if (-not $script:SectionSeen.ContainsKey($Title)) {
+        $script:SectionSeen[$Title] = $true
+        $script:SectionOrder += $Title
+    }
+}
+
+function Clean-Value {
+    param([string]$Value)
+    if ($null -eq $Value) { return '' }
+    $v = $Value -replace "`r", ' ' -replace "`n", ' ' -replace "`t", ' '
+    return $v.Trim()
+}
+
+function Add-Row {
+    param([string]$Label, [string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { $Value = 'N/A' }
+    $Value = Clean-Value $Value
+    if ([string]::IsNullOrEmpty($Value)) { $Value = 'N/A' }
+    $script:RecSec += $script:CurSec
+    $script:RecKind += 'row'
+    $script:RecLabel += $Label
+    $script:RecValue += $Value
+}
+
+function Add-Note {
+    param([string]$Value)
+    $script:RecSec += $script:CurSec
+    $script:RecKind += 'note'
+    $script:RecLabel += ''
+    $script:RecValue += (Clean-Value $Value)
+}
+
+function Add-Subhead {
+    param([string]$Value)
+    $script:RecSec += $script:CurSec
+    $script:RecKind += 'sub'
+    $script:RecLabel += ''
+    $script:RecValue += (Clean-Value $Value)
+}
+
+function Add-Raw {
+    param([string]$Value)
+    $script:RecSec += $script:CurSec
+    $script:RecKind += 'raw'
+    $script:RecLabel += ''
+    $script:RecValue += (Clean-Value $Value)
+}
+
+# ---------------------------------------------------------------------------
+# Help / usage
+# ---------------------------------------------------------------------------
+function Show-Usage {
+    @'
+droidwild - read-only Android audit, hardware inventory, diagnostics and
+security check over ADB, built to check new, used and refurbished Android
+phones and tablets from Windows, macOS or Linux.
+
+Usage:
+  droidwild.ps1 [options]
+
+Options:
+  -Deep                Include installed third-party apps, disabled packages,
+                       system app count, default launcher, accessibility
+                       services and sensor list.
+  -Redact              Mask serial numbers, Android ID, device name, Wi-Fi/
+                       Bluetooth MAC addresses, IPv4 addresses and SSID.
+  -OutputDir DIR       Write reports to DIR: .log, .json, .html and .csv.
+  -Serial ID           Use a specific device serial (default: first connected
+                       authorized device).
+  -NoColor             Disable ANSI colors (also honors NO_COLOR).
+  -Color               Force ANSI colors even when not writing to a TTY.
+  -Help                Show this help and exit.
+  -Version             Show version and exit.
+
+Requirements:
+  - adb (Android Platform Tools) on PATH, or set DROIDWILD_ADB to adb.exe.
+  - Android device connected over USB (or wireless ADB after `adb connect`)
+    with USB debugging enabled and the RSA key authorized.
+  - No root required; values Android does not expose to shell users are shown
+    as N/A.
+
+Examples:
+  droidwild
+  droidwild -Deep -Redact
+  droidwild -OutputDir C:\Reports
+  droidwild -Serial R58M123456A
+
+Read-only by design: no settings are changed, nothing is installed, no files
+on the phone are read or written, and no network requests are made by
+droidwild itself (ADB talks to the connected device over USB or local network).
+'@ | Write-Output
+}
+
+# ---------------------------------------------------------------------------
+# ADB handling
+# ---------------------------------------------------------------------------
+function Convert-ToArgString {
+    param([string[]]$Arguments)
+    $parts = @()
+    foreach ($a in $Arguments) {
+        $arg = if ($null -eq $a) { '' } else { [string]$a }
+        if ($arg -match '[\s"]') {
+            $arg = '"' + ($arg -replace '"', '\"') + '"'
+        }
+        $parts += $arg
+    }
+    return ($parts -join ' ')
+}
+
+function Invoke-AdbProcess {
+    param([string[]]$Arguments, [int]$TimeoutSec = 20)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $script:Adb
+    $psi.Arguments = Convert-ToArgString $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try { [void]$p.Start() } catch { return '' }
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $exited = $p.WaitForExit($TimeoutSec * 1000)
+    if (-not $exited) {
+        try { $p.Kill() } catch { }
+        return ''
+    }
+    try { $out = $outTask.Result } catch { $out = '' }
+    if ($null -eq $out) { return '' }
+    return (($out -replace "`r", '').TrimEnd("`n"))
+}
+
+function Invoke-AdbShell {
+    param([string[]]$CmdArgs)
+    $all = @('-s', $script:Serial, 'shell') + $CmdArgs
+    return (Invoke-AdbProcess -Arguments $all)
+}
+
+function Invoke-AdbSh {
+    param([string]$Command)
+    return (Invoke-AdbProcess -Arguments @('-s', $script:Serial, 'shell', $Command))
+}
+
+function Find-Adb {
+    $candidates = @()
+    if ($env:DROIDWILD_ADB) { $candidates += $env:DROIDWILD_ADB }
+    $cmd = Get-Command adb -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { $candidates += $cmd.Source }
+    if ($env:ANDROID_HOME) {
+        $candidates += (Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe')
+        $candidates += (Join-Path $env:ANDROID_HOME 'platform-tools/adb')
+    }
+    if ($env:ANDROID_SDK_ROOT) {
+        $candidates += (Join-Path $env:ANDROID_SDK_ROOT 'platform-tools\adb.exe')
+        $candidates += (Join-Path $env:ANDROID_SDK_ROOT 'platform-tools/adb')
+    }
+    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe') }
+    if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'Android\platform-tools\adb.exe') }
+    $candidates += 'C:\platform-tools\adb.exe'
+    if ($env:HOME) {
+        $candidates += "$env:HOME/Library/Android/sdk/platform-tools/adb"
+        $candidates += '/opt/homebrew/bin/adb'
+        $candidates += '/usr/local/bin/adb'
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+            $script:Adb = $c
+            break
+        }
+    }
+    if (-not $script:Adb) {
+        Fail @'
+adb not found. Install Android Platform Tools:
+  Windows: download platform-tools, unzip, and add its folder to PATH
+           (or set DROIDWILD_ADB=C:\platform-tools\adb.exe)
+  macOS:   brew install android-platform-tools
+  Linux:   sudo apt install android-tools-adb
+Then try again.
+'@
+    }
+
+    if ($NoColor -or $env:NO_COLOR) {
+        $script:ColorOn = $false
+    }
+    elseif ($Color) {
+        $script:ColorOn = $true
+    }
+    else {
+        $script:ColorOn = $false
+        try {
+            if ($Host.UI.SupportsVirtualTerminal) { $script:ColorOn = $true }
+        }
+        catch { $script:ColorOn = $false }
+    }
+}
+
+function Detect-Device {
+    $out = Invoke-AdbProcess -Arguments @('devices', '-l')
+    $serials = @()
+    $states = @()
+    foreach ($line in (Get-Lines $out)) {
+        $t = $line.Trim()
+        if ($t.Length -eq 0) { continue }
+        if ($t.StartsWith('List of devices')) { continue }
+        if ($t.StartsWith('*') -or $t.StartsWith('adb ')) { continue }
+        $m = [regex]::Match($t, '^(\S+)\s+(device|unauthorized|offline|recovery|sideload|bootloader)\b')
+        if ($m.Success) {
+            $serials += $m.Groups[1].Value
+            $states += $m.Groups[2].Value
+        }
+    }
+
+    if ($serials.Count -eq 0) {
+        Fail @'
+no Android device detected by adb.
+Connect the phone with a data-capable USB cable, unlock it, enable
+Developer options -> USB debugging, and accept the RSA fingerprint prompt.
+Then check: adb devices -l
+'@
+    }
+
+    if ($Serial) {
+        $found = $false
+        for ($i = 0; $i -lt $serials.Count; $i++) {
+            if ($serials[$i] -eq $Serial) {
+                $found = $true
+                if ($states[$i] -ne 'device') {
+                    if ($states[$i] -eq 'unauthorized') {
+                        Fail "device $Serial is unauthorized. Unlock it and accept the USB debugging RSA prompt, then retry."
+                    }
+                    elseif ($states[$i] -eq 'offline') {
+                        Fail "device $Serial is offline. Reconnect USB or run: adb reconnect offline"
+                    }
+                    else {
+                        Fail "device $Serial is in state '$($states[$i])', not 'device'."
+                    }
+                }
+            }
+        }
+        if (-not $found) { Fail "device serial '$Serial' not found in: adb devices -l" }
+        $script:Serial = $Serial
+        Add-Term $script:Serial
+        return
+    }
+
+    $chosen = ''
+    $unauthorized = @()
+    $offline = @()
+    $others = @()
+    $deviceCount = 0
+    for ($i = 0; $i -lt $serials.Count; $i++) {
+        if ($states[$i] -eq 'device') {
+            $deviceCount++
+            if (-not $chosen) { $chosen = $serials[$i] }
+        }
+        elseif ($states[$i] -eq 'unauthorized') {
+            $unauthorized += $serials[$i]
+        }
+        elseif ($states[$i] -eq 'offline') {
+            $offline += $serials[$i]
+        }
+        else {
+            $others += "$($serials[$i]):$($states[$i])"
+        }
+    }
+
+    if (-not $chosen) {
+        if ($unauthorized.Count -gt 0) {
+            Fail @"
+connected device is unauthorized ($($unauthorized -join ', ')).
+Unlock the phone, tap 'Allow' on the USB debugging RSA prompt, then retry.
+If no prompt appears: adb kill-server; adb start-server
+"@
+        }
+        if ($offline.Count -gt 0) {
+            Fail "connected device is offline ($($offline -join ', ')). Reconnect USB or run: adb reconnect offline"
+        }
+        Fail "no device in 'device' state (found: $($others -join ', ')). Check USB debugging authorization."
+    }
+
+    $script:Serial = $chosen
+    Add-Term $script:Serial
+    if ($serials.Count -gt 1) {
+        $script:DeviceNote = "Multiple adb devices detected; using first authorized device: $($script:Serial). Use -Serial to choose another."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Android data collection
+# ---------------------------------------------------------------------------
+function Get-Prop {
+    param([string]$Key)
+    if ([string]::IsNullOrEmpty($script:Props)) { return '' }
+    $pattern = '^\[' + [regex]::Escape($Key) + '\]: \[(.*)\]$'
+    foreach ($line in (Get-Lines $script:Props)) {
+        $m = [regex]::Match($line, $pattern)
+        if ($m.Success) { return $m.Groups[1].Value }
+    }
+    return ''
+}
+
+function Test-Feature {
+    param([string]$Feature)
+    if ([string]::IsNullOrEmpty($script:PmFeatures)) { return $false }
+    $pattern = '(?m)^feature:' + [regex]::Escape($Feature) + '\s*$'
+    return [regex]::IsMatch($script:PmFeatures, $pattern)
+}
+
+function Get-FeatureLabel {
+    param([string[]]$Features)
+    foreach ($f in $Features) {
+        if (Test-Feature $f) { return 'Yes' }
+    }
+    return 'Not declared'
+}
+
+function Collect-DeviceData {
+    $script:Props = Invoke-AdbShell @('getprop')
+    $script:DumpsysBattery = Invoke-AdbShell @('dumpsys', 'battery')
+    $script:DumpsysDiskstats = Invoke-AdbSh 'dumpsys diskstats | head -n 60'
+    $script:Meminfo = Invoke-AdbShell @('cat', '/proc/meminfo')
+    $script:Cpuinfo = Invoke-AdbShell @('cat', '/proc/cpuinfo')
+    $script:CpuPresent = Invoke-AdbShell @('ls', '/sys/devices/system/cpu')
+    $script:CpuFreq = Invoke-AdbShell @('cat', '/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq')
+    $script:UptimeRaw = Invoke-AdbShell @('cat', '/proc/uptime')
+    $script:KernelVersion = Invoke-AdbShell @('uname', '-r')
+    $script:WmSize = Invoke-AdbShell @('wm', 'size')
+    $script:WmDensity = Invoke-AdbShell @('wm', 'density')
+    $script:RefreshRaw = Invoke-AdbSh "dumpsys display | grep -oE 'fps=[0-9.]+' | sort -u | head -n 5"
+    $script:Getenforce = Invoke-AdbShell @('getenforce')
+    $script:DfData = Invoke-AdbShell @('df', '-k', '/data')
+    $script:IpAddr = Invoke-AdbShell @('ip', 'addr')
+    $script:IpRoute = Invoke-AdbShell @('ip', 'route')
+    $script:WifiStatus = Invoke-AdbShell @('cmd', 'wifi', 'status')
+    $script:PmFeatures = Invoke-AdbShell @('pm', 'list', 'features')
+    $script:DevicePolicy = Invoke-AdbShell @('dumpsys', 'device_policy')
+    $script:SettingsAndroidId = Invoke-AdbShell @('settings', 'get', 'secure', 'android_id')
+    $script:SettingsAdbEnabled = Invoke-AdbShell @('settings', 'get', 'global', 'adb_enabled')
+    $script:SettingsDevSettings = Invoke-AdbShell @('settings', 'get', 'global', 'development_settings_enabled')
+    $script:SettingsDeviceName = Invoke-AdbShell @('settings', 'get', 'global', 'device_name')
+    $script:LockscreenDisabled = Invoke-AdbShell @('locksettings', 'get-disabled')
+    $script:LockScreenSetting = Invoke-AdbShell @('settings', 'get', 'secure', 'lockscreen.disabled')
+    $script:GmsVersion = Invoke-AdbSh 'dumpsys package com.google.android.gms | grep -m1 versionName'
+    $script:VendingVersion = Invoke-AdbSh 'dumpsys package com.android.vending | grep -m1 versionName'
+    $script:RootCheck = Invoke-AdbSh "command -v su 2>/dev/null; pm list packages | grep -Ei 'magisk|superuser|kernelsu|topjohnwu' 2>/dev/null"
+
+    Add-Term (Get-Prop 'ro.serialno')
+    Add-Term (Get-Prop 'ro.boot.serialno')
+    Add-Term $script:SettingsAndroidId
+    Add-Term $script:SettingsDeviceName
+    Add-Term (Get-Prop 'ro.boot.hostname')
+    Add-Term (Get-Prop 'ro.boot.wifimacaddr')
+    Add-Term (Get-Prop 'ro.boot.btmacaddr')
+}
+
+# ---------------------------------------------------------------------------
+# Section: Identity
+# ---------------------------------------------------------------------------
+function Collect-Identity {
+    Add-Section 'Identity'
+
+    $manufacturer = Get-Prop 'ro.product.manufacturer'
+    $brand = Get-Prop 'ro.product.brand'
+    $model = Get-Prop 'ro.product.model'
+    $device = Get-Prop 'ro.product.device'
+    $android = Get-Prop 'ro.build.version.release'
+    $api = Get-Prop 'ro.build.version.sdk'
+    $buildId = Get-Prop 'ro.build.id'
+    $patch = Get-Prop 'ro.build.version.security_patch'
+    $kernel = $script:KernelVersion
+    if (-not $kernel) { $kernel = Get-Prop 'ro.kernel.version' }
+    $baseband = Get-Prop 'gsm.version.baseband'
+    $abi = Get-Prop 'ro.product.cpu.abi'
+    $abilist = Get-Prop 'ro.product.cpu.abilist'
+
+    Add-Row 'Manufacturer' $manufacturer
+    Add-Row 'Brand' $brand
+    Add-Row 'Model' $model
+    Add-Row 'Device Codename' $device
+    Add-Row 'Android Version' $android
+    Add-Row 'API Level' $api
+    Add-Row 'Build ID' $buildId
+    Add-Row 'Security Patch' $patch
+    Add-Row 'Kernel' $kernel
+    Add-Row 'Baseband' $baseband
+    $abiText = $abi
+    if ($abilist) {
+        if ($abiText) { $abiText = "$abiText ($abilist)" } else { $abiText = $abilist }
+    }
+    Add-Row 'ABI' $abiText
+
+    $socMfr = Get-Prop 'ro.soc.manufacturer'
+    $socModel = Get-Prop 'ro.soc.model'
+    $chip = Get-Trim ("$socMfr $socModel")
+    if (-not $chip) { $chip = Get-Prop 'ro.board.platform' }
+    if (-not $chip) { $chip = Get-Prop 'ro.hardware' }
+    if (-not $chip) {
+        foreach ($l in (Get-Lines $script:Cpuinfo)) {
+            $m = [regex]::Match($l.Trim(), '^Hardware\s*:\s*(.*)$')
+            if ($m.Success) { $chip = $m.Groups[1].Value.Trim(); break }
+        }
+    }
+    Add-Row 'Chipset' $chip
+
+    $cpuCores = 0
+    foreach ($l in (Get-Lines $script:CpuPresent)) {
+        if ($l.Trim() -match '^cpu[0-9]+$') { $cpuCores++ }
+    }
+    if ($cpuCores -eq 0) {
+        foreach ($l in (Get-Lines $script:Cpuinfo)) {
+            if ($l -match '^processor\s*:') { $cpuCores++ }
+        }
+    }
+    if ($cpuCores -gt 0) { Add-Row 'CPU Cores' "$cpuCores" }
+
+    if ($script:CpuFreq -match '^\d+$' -and [int64]$script:CpuFreq -gt 0) {
+        $freqGhz = [double]$script:CpuFreq / 1000000.0
+        Add-Row 'Max CPU Frequency' "$(Format-Num $freqGhz '0.00') GHz"
+    }
+
+    $memTotalKb = 0
+    $memAvailKb = 0
+    foreach ($l in (Get-Lines $script:Meminfo)) {
+        $t = $l.Trim()
+        if ($t -match '^MemTotal:\s+(\d+)\s+kB') { $memTotalKb = [int64]$Matches[1] }
+        if ($t -match '^MemAvailable:\s+(\d+)\s+kB') { $memAvailKb = [int64]$Matches[1] }
+    }
+    if ($memAvailKb -eq 0) {
+        foreach ($l in (Get-Lines $script:Meminfo)) {
+            $t = $l.Trim()
+            if ($t -match '^MemFree:\s+(\d+)\s+kB') { $memAvailKb = [int64]$Matches[1] }
+        }
+    }
+    $memSummary = ''
+    if ($memTotalKb -gt 0) {
+        $memSummary = "$(Format-Num ($memTotalKb / 1048576.0)) GB total"
+        if ($memAvailKb -gt 0) {
+            $memSummary += ", $(Format-Num ($memAvailKb / 1048576.0)) GB available ($(Format-Num ($memAvailKb / $memTotalKb * 100) '0')%)"
+        }
+    }
+    Add-Row 'Memory (RAM)' $memSummary
+    Add-Row 'Serial Number' (Get-Prop 'ro.serialno')
+    Add-Row 'Android ID' $script:SettingsAndroidId
+    Add-Row 'Device Name' $script:SettingsDeviceName
+
+    $uptime = $script:UptimeRaw.Trim()
+    $upParts = $uptime -split '\s+'
+    $upFmt = ''
+    if ($upParts.Count -gt 0 -and $upParts[0] -match '^\d+(\.\d+)?$') {
+        $s = [int64][math]::Floor([double]$upParts[0])
+        $d = [int64][math]::Floor($s / 86400); $s -= $d * 86400
+        $h = [int64][math]::Floor($s / 3600); $s -= $h * 3600
+        $m = [int64][math]::Floor($s / 60)
+        $dWord = if ($d -eq 1) { 'day' } else { 'days' }
+        $hWord = if ($h -eq 1) { 'hour' } else { 'hours' }
+        $mWord = if ($m -eq 1) { 'minute' } else { 'minutes' }
+        if ($d -gt 0) { $upFmt += "$d $dWord, " }
+        $upFmt += "$h $hWord, $m $mWord"
+    }
+    Add-Row 'Uptime' $upFmt
+    Add-Row 'Time Zone' (Get-Prop 'persist.sys.timezone')
+
+    $script:Manufacturer = $manufacturer
+    $script:Model = $model
+    $script:AndroidVersion = $android
+    $script:ApiLevel = $api
+    $script:SecurityPatch = $patch
+
+    if ($script:DeviceNote) { Add-Note $script:DeviceNote }
+}
+
+# ---------------------------------------------------------------------------
+# Section: Battery
+# ---------------------------------------------------------------------------
+function Collect-Battery {
+    Add-Section 'Battery'
+
+    $level = Get-Kv $script:DumpsysBattery 'level'
+    $scale = Get-Kv $script:DumpsysBattery 'scale'
+    $statusNum = Get-Kv $script:DumpsysBattery 'status'
+    $healthNum = Get-Kv $script:DumpsysBattery 'health'
+    $present = Get-Kv $script:DumpsysBattery 'present'
+    $voltageRaw = Get-Kv $script:DumpsysBattery 'voltage'
+    $tempRaw = Get-Kv $script:DumpsysBattery 'temperature'
+    $technology = Get-Kv $script:DumpsysBattery 'technology'
+    $counterRaw = Get-Kv $script:DumpsysBattery 'charge counter'
+
+    $batStatus = switch ($statusNum) {
+        '2' { 'Charging' }
+        '3' { 'Discharging' }
+        '4' { 'Not charging' }
+        '5' { 'Full' }
+        '1' { 'Unknown' }
+        default { if ($statusNum) { $statusNum } else { 'Unknown' } }
+    }
+    $batHealth = switch ($healthNum) {
+        '2' { 'Good' }
+        '3' { 'Overheat' }
+        '4' { 'Dead' }
+        '5' { 'Over voltage' }
+        '6' { 'Unspecified failure' }
+        '7' { 'Cold' }
+        '1' { 'Unknown' }
+        default { if ($healthNum) { $healthNum } else { 'Unknown' } }
+    }
+
+    $charge = 'N/A'
+    if ($level -match '^\d+$') {
+        if ($scale -match '^\d+$' -and $scale -ne '100' -and [int]$scale -gt 0) {
+            $charge = "$(Format-Num ([double]$level / [double]$scale * 100) '0')%"
+        }
+        else {
+            $charge = "${level}%"
+        }
+    }
+
+    $powerSource = 'Battery'
+    if ((Get-Kv $script:DumpsysBattery 'AC powered') -eq 'true') { $powerSource = 'AC' }
+    if ((Get-Kv $script:DumpsysBattery 'USB powered') -eq 'true') { $powerSource = 'USB' }
+    if ((Get-Kv $script:DumpsysBattery 'Wireless powered') -eq 'true') { $powerSource = 'Wireless' }
+
+    $tempC = ''
+    $tempSummary = 'N/A'
+    if ($tempRaw -match '^-?\d+$') {
+        $tempC = Format-Num ([double]$tempRaw / 10.0) '0.0'
+        $tempSummary = "$tempC C"
+    }
+
+    $voltageSummary = 'N/A'
+    if ($voltageRaw -match '^\d+$') {
+        $voltageSummary = "$voltageRaw mV ($(Format-Num ([double]$voltageRaw / 1000.0) '0.00') V)"
+    }
+
+    $counterSummary = 'N/A'
+    if ($counterRaw -match '^\d+$') {
+        $counterSummary = "$(Format-Num ([double]$counterRaw / 1000.0) '0') mAh ($counterRaw uAh)"
+    }
+
+    $cycles = ''
+    foreach ($l in (Get-Lines $script:DumpsysBattery)) {
+        $m = [regex]::Match($l.Trim(), '^[Cc]ycle[ _][Cc]ount\s*:\s*(\d+)')
+        if ($m.Success) { $cycles = $m.Groups[1].Value; break }
+    }
+
+    Add-Row 'Charge Level' $charge
+    Add-Row 'Status' $batStatus
+    Add-Row 'Health' $batHealth
+    Add-Row 'Power Source' $powerSource
+    Add-Row 'Temperature' $tempSummary
+    Add-Row 'Voltage' $voltageSummary
+    Add-Row 'Technology' $technology
+    Add-Row 'Charge Counter' $counterSummary
+    if ($cycles) { Add-Row 'Cycle Count' $cycles } else { Add-Row 'Cycle Count' 'N/A (not exposed by Android)' }
+    Add-Row 'Present' $present
+
+    $script:BatHealth = $batHealth
+    $script:BatTempC = $tempC
+}
+
+# ---------------------------------------------------------------------------
+# Section: Storage
+# ---------------------------------------------------------------------------
+function Collect-Storage {
+    Add-Section 'Storage'
+
+    $dfLine = ''
+    foreach ($l in (Get-Lines $script:DfData)) {
+        $t = $l.Trim()
+        if ($t.Length -gt 0) {
+            $parts = $t -split '\s+'
+            if ($parts.Count -ge 5) { $dfLine = $t }
+        }
+    }
+    $script:FreePct = ''
+    if ($dfLine) {
+        $parts = $dfLine -split '\s+'
+        $n = $parts.Count
+        $totalK = $parts[$n - 5]
+        $usedK = $parts[$n - 4]
+        $availK = $parts[$n - 3]
+        $usePct = $parts[$n - 2]
+        if ($totalK -match '^\d+$' -and $usedK -match '^\d+$' -and $availK -match '^\d+$' -and [double]$totalK -gt 0) {
+            $t = [double]$totalK; $u = [double]$usedK; $a = [double]$availK
+            Add-Row 'Storage (/data)' "$(Format-Num ($t / 1048576.0)) GB total, $(Format-Num ($u / 1048576.0)) GB used ($(Format-Num ($u / $t * 100) '0')%), $(Format-Num ($a / 1048576.0)) GB available"
+            $freeNum = [math]::Round($a / $t * 100, 0)
+            $script:FreePct = Format-Num $freeNum '0'
+            Add-Row 'Space Used' "$(Format-Num ($u / $t * 100))%"
+            Add-Row 'Free Space' "$($script:FreePct)%"
+        }
+        else {
+            Add-Row 'Storage (/data)' 'N/A'
+        }
+    }
+    else {
+        Add-Row 'Storage (/data)' 'N/A'
+        Add-Note 'df -k /data did not return parsable storage numbers.'
+    }
+
+    $dsLines = @()
+    foreach ($l in (Get-Lines $script:DumpsysDiskstats)) {
+        if ($l -match '(?i)lifetime|written|write|emmc|ufs|trim') {
+            $dsLines += ($l.Trim() -replace '\s+', ' ')
+        }
+    }
+    if ($dsLines.Count -gt 4) { $dsLines = $dsLines[0..3] }
+    Add-Row 'Disk Stats' (Join-Lines $dsLines)
+
+    $cryptoState = Get-Prop 'ro.crypto.state'
+    $cryptoType = Get-Prop 'ro.crypto.type'
+    $script:EncryptionState = $cryptoState
+    $encText = if ($cryptoState) { $cryptoState } else { 'Unknown' }
+    if ($cryptoType) { $encText = "$encText ($cryptoType-based)" }
+    Add-Row 'Encryption State' $encText
+}
+
+# ---------------------------------------------------------------------------
+# Section: Security & Locks
+# ---------------------------------------------------------------------------
+function Collect-Security {
+    Add-Section 'Security & Locks'
+
+    $vbState = Get-Prop 'ro.boot.verifiedbootstate'
+    $flashLocked = Get-Prop 'ro.boot.flash.locked'
+    $vbmeta = Get-Prop 'ro.boot.vbmeta.device_state'
+
+    $bootloader = 'Unknown'
+    if ($flashLocked -eq '0' -or $vbmeta -eq 'unlocked' -or $vbState -eq 'orange' -or $vbState -eq 'red') {
+        $bootloader = 'Unlocked'
+    }
+    elseif ($vbState -eq 'yellow') {
+        $bootloader = 'Locked (custom key)'
+    }
+    elseif ($flashLocked -eq '1' -or $vbmeta -eq 'locked' -or $vbState -eq 'green') {
+        $bootloader = 'Locked'
+    }
+
+    $vbDisplay = switch ($vbState) {
+        'green' { 'green (locked, stock verified boot)' }
+        'yellow' { 'yellow (locked, custom signing key)' }
+        'orange' { 'orange (bootloader unlocked)' }
+        'red' { 'red (verification failed / unlocked)' }
+        '' { 'N/A' }
+        default { $vbState }
+    }
+
+    $buildTags = Get-Prop 'ro.build.tags'
+    $buildType = Get-Prop 'ro.build.type'
+    $selinux = Get-Trim $script:Getenforce
+    if (-not $selinux) { $selinux = 'Unknown' }
+
+    $blText = $bootloader
+    if ($vbState) { $blText = "$bootloader (verified boot: $vbState)" }
+    Add-Row 'Bootloader' $blText
+    Add-Row 'Verified Boot State' $vbDisplay
+    Add-Row 'Build Tags' $(if ($buildTags) { $buildTags } else { 'Unknown' })
+    Add-Row 'Build Type' $(if ($buildType) { $buildType } else { 'Unknown' })
+    Add-Row 'SELinux' $selinux
+
+    $cryptoState = Get-Prop 'ro.crypto.state'
+    $cryptoType = Get-Prop 'ro.crypto.type'
+    $encText = if ($cryptoState) { $cryptoState } else { 'Unknown' }
+    if ($cryptoType) { $encText = "$encText ($cryptoType-based)" }
+    Add-Row 'Encryption' $encText
+
+    $patch = Get-Prop 'ro.build.version.security_patch'
+    $patchAgeDays = ''
+    if ($patch -match '^\d{4}-\d{2}-\d{2}$') {
+        try {
+            $parsed = [datetime]::ParseExact($patch, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+            $patchAgeDays = ((Get-Date).Date - $parsed.Date).Days
+        }
+        catch { $patchAgeDays = '' }
+    }
+    $patchDisplay = if ($patch) { $patch } else { 'Unknown' }
+    if ($patchAgeDays -ne '') { $patchDisplay = "$patch ($patchAgeDays days ago)" }
+    Add-Row 'Security Patch' $patchDisplay
+
+    $rootLines = @()
+    foreach ($l in (Get-Lines $script:RootCheck)) {
+        $t = $l.Trim()
+        if ($t.Length -gt 0) { $rootLines += $t }
+    }
+    $rootFound = 0
+    if ($rootLines.Count -gt 0) {
+        $rootFound = 1
+        if ($rootLines.Count -gt 5) { $rootLines = $rootLines[0..4] }
+        Add-Row 'Root Indicators' (Join-Lines $rootLines)
+    }
+    else {
+        Add-Row 'Root Indicators' 'None detected'
+    }
+    $debuggable = Get-Prop 'ro.debuggable'
+    Add-Row 'Build Debuggable' $(if ($debuggable) { $debuggable } else { 'Unknown' })
+
+    $lockState = 'unknown'
+    $lockDisplay = 'Unknown (not exposed to shell on this Android build)'
+    $lsd = (Get-Trim $script:LockscreenDisabled).ToLowerInvariant()
+    if ($lsd -eq 'true') {
+        $lockState = 'disabled'
+        $lockDisplay = 'Disabled (no secure lock set)'
+    }
+    elseif ($lsd -eq 'false') {
+        $lockState = 'enabled'
+        $lockDisplay = 'Enabled (secure lock set)'
+    }
+    else {
+        $lsSetting = (Get-Trim $script:LockScreenSetting)
+        if ($lsSetting -eq '1') {
+            $lockState = 'disabled'
+            $lockDisplay = 'Disabled (lockscreen.disabled=1)'
+        }
+        elseif ($lsSetting -eq '0') {
+            $lockState = 'enabled'
+            $lockDisplay = 'Enabled (lockscreen.disabled=0)'
+        }
+    }
+    Add-Row 'Screen Lock' $lockDisplay
+
+    $admins = @()
+    foreach ($l in (Get-Lines $script:DevicePolicy)) {
+        foreach ($m in [regex]::Matches($l, 'ComponentInfo\{([^}]*)\}')) {
+            $admins += $m.Groups[1].Value
+        }
+    }
+    $admins = @($admins | Sort-Object -Unique)
+    if ($admins.Count -gt 0) {
+        $showAdmins = $admins
+        if ($showAdmins.Count -gt 6) { $showAdmins = $showAdmins[0..5] }
+        Add-Row 'Device Admin Apps' "$($admins.Count): $(Join-Lines $showAdmins)"
+    }
+    else {
+        Add-Row 'Device Admin Apps' 'None detected'
+    }
+
+    $devOpts = (Get-Trim $script:SettingsDevSettings)
+    $adbEnabled = (Get-Trim $script:SettingsAdbEnabled)
+    $devDisplay = switch ($devOpts) { '1' { 'Enabled' } '0' { 'Disabled' } default { if ($devOpts) { $devOpts } else { 'Unknown' } } }
+    $adbDisplay = switch ($adbEnabled) { '1' { 'Enabled' } '0' { 'Disabled' } default { if ($adbEnabled) { $adbEnabled } else { 'Unknown' } } }
+    Add-Row 'Developer Options' $devDisplay
+    Add-Row 'USB Debugging (ADB)' $adbDisplay
+
+    $gms = Get-Kv $script:GmsVersion 'versionName'
+    if (-not $gms -and $script:GmsVersion -match 'versionName=([^\s]+)') { $gms = $Matches[1] }
+    $vending = Get-Kv $script:VendingVersion 'versionName'
+    if (-not $vending -and $script:VendingVersion -match 'versionName=([^\s]+)') { $vending = $Matches[1] }
+    Add-Row 'Google Play Services' $(if ($gms) { $gms } else { 'Not installed or unavailable' })
+    Add-Row 'Google Play Store' $(if ($vending) { $vending } else { 'Not installed or unavailable' })
+
+    Add-Note 'Play Protect status, Google account, and FRP state are not exposed to ADB without signing in; verify on-device.'
+    Add-Note 'Sensitive hardware IDs (IMEI/MEID) are intentionally not queried; Android restricts them to privileged apps.'
+
+    $script:BootloaderState = $bootloader
+    $script:SelinuxState = $selinux
+    $script:BuildTags = $buildTags
+    $script:BuildType = $buildType
+    $script:PatchAgeDays = $patchAgeDays
+    $script:RootFound = $rootFound
+    $script:ScreenLockState = $lockState
+    $script:DevOptionsState = $devOpts
+    $script:AdbEnabledState = $adbEnabled
+    $script:AdminCount = $admins.Count
+}
+
+# ---------------------------------------------------------------------------
+# Section: Display & Hardware
+# ---------------------------------------------------------------------------
+function Collect-Hardware {
+    Add-Section 'Display & Hardware'
+
+    $physSize = ''
+    $overSize = ''
+    foreach ($l in (Get-Lines $script:WmSize)) {
+        $t = $l.Trim()
+        if ($t -match '^Physical size:\s*(.+)$') { $physSize = $Matches[1].Trim() }
+        if ($t -match '^Override size:\s*(.+)$') { $overSize = $Matches[1].Trim() }
+    }
+    $physDensity = ''
+    $overDensity = ''
+    foreach ($l in (Get-Lines $script:WmDensity)) {
+        $t = $l.Trim()
+        if ($t -match '^Physical density:\s*(.+)$') { $physDensity = $Matches[1].Trim() }
+        if ($t -match '^Override density:\s*(.+)$') { $overDensity = $Matches[1].Trim() }
+    }
+
+    $resText = if ($physSize) { $physSize } else { 'N/A' }
+    if ($overSize) { $resText = "$resText (override: $overSize)" }
+    Add-Row 'Screen Resolution' $resText
+
+    $denText = ''
+    if ($physDensity) { $denText = "$physDensity dpi" }
+    if ($overDensity) { $denText += " (override: $overDensity dpi)" }
+    Add-Row 'Screen Density' $denText
+
+    $rates = @()
+    foreach ($l in (Get-Lines $script:RefreshRaw)) {
+        $m = [regex]::Match($l, 'fps=(\d+)')
+        if ($m.Success) {
+            $r = $m.Groups[1].Value
+            if ($rates -notcontains $r) { $rates += $r }
+        }
+    }
+    $rates = @($rates | Sort-Object { [int]$_ })
+    $refreshText = 'N/A (not reported)'
+    if ($rates.Count -gt 0) { $refreshText = (($rates -join ', ') + ' Hz') }
+    Add-Row 'Refresh Rates' $refreshText
+
+    Add-Row 'Camera' (Get-FeatureLabel @('android.hardware.camera', 'android.hardware.camera.any'))
+    Add-Row 'Front Camera' (Get-FeatureLabel @('android.hardware.camera.front'))
+    Add-Row 'Camera Flash' (Get-FeatureLabel @('android.hardware.camera.flash'))
+    Add-Row 'NFC' (Get-FeatureLabel @('android.hardware.nfc'))
+    Add-Row 'Bluetooth LE' (Get-FeatureLabel @('android.hardware.bluetooth_le'))
+    Add-Row 'Wi-Fi' (Get-FeatureLabel @('android.hardware.wifi'))
+    Add-Row 'Cellular Radio' (Get-FeatureLabel @('android.hardware.telephony', 'android.hardware.telephony.gsm'))
+    Add-Row 'GPS' (Get-FeatureLabel @('android.hardware.location.gps'))
+    Add-Row 'Fingerprint Sensor' (Get-FeatureLabel @('android.hardware.fingerprint'))
+    Add-Row 'USB Host' (Get-FeatureLabel @('android.hardware.usb.host'))
+}
+
+# ---------------------------------------------------------------------------
+# Section: Network
+# ---------------------------------------------------------------------------
+function Collect-Network {
+    Add-Section 'Network'
+
+    $ssid = ''
+    if ($script:WifiStatus -match 'connected to "([^"]+)"') { $ssid = $Matches[1] }
+    if (-not $ssid -and $script:WifiStatus -match 'SSID[:=]\s*"?([^",]+)"?') { $ssid = $Matches[1].Trim() }
+    if ($ssid) { Add-Term $ssid }
+
+    $wifiLines = @()
+    foreach ($l in (Get-Lines $script:WifiStatus)) {
+        $t = ($l.Trim() -replace '\s+', ' ')
+        if ($t -match '(?i)wifi is|connected to|ssid|disabled|enabled') { $wifiLines += $t }
+        if ($wifiLines.Count -ge 3) { break }
+    }
+    $wifiText = Join-Lines $wifiLines
+    if (-not $wifiText) { $wifiText = 'N/A (cmd wifi status unavailable)' }
+    Add-Row 'Wi-Fi Status' $wifiText
+
+    $wifiMac = ''
+    $inWifi = $false
+    foreach ($l in (Get-Lines $script:IpAddr)) {
+        if ($l -match '^\d+:\s+wlan0([:@\s]|$)') { $inWifi = $true; continue }
+        if ($inWifi -and $l -match '^\d+:\s+') { $inWifi = $false }
+        if ($inWifi -and $l -match 'link/ether\s+([0-9A-Fa-f:]{17})') { $wifiMac = $Matches[1]; break }
+    }
+    if ($wifiMac) { Add-Term $wifiMac }
+    Add-Row 'Wi-Fi MAC Address' $(if ($wifiMac) { $wifiMac } else { 'N/A' })
+
+    $iface = ''
+    $ipv4s = @()
+    foreach ($l in (Get-Lines $script:IpAddr)) {
+        $m = [regex]::Match($l, '^\d+:\s+([^:@\s]+)')
+        if ($m.Success) { $iface = $m.Groups[1].Value; continue }
+        $m2 = [regex]::Match($l, '^\s+inet\s+(\S+)')
+        if ($m2.Success -and $iface -and $iface -ne 'lo') {
+            $ipv4s += "${iface}: $($m2.Groups[1].Value)"
+        }
+    }
+    $ipText = Join-Lines $ipv4s
+    Add-Row 'IPv4 Addresses' $(if ($ipText) { $ipText } else { 'N/A' })
+
+    $defaultRoute = ''
+    foreach ($l in (Get-Lines $script:IpRoute)) {
+        $t = ($l.Trim() -replace '\s+', ' ')
+        if ($t -match '^default\s') { $defaultRoute = $t; break }
+    }
+    $gw = ''
+    $dev = ''
+    if ($defaultRoute) {
+        $parts = $defaultRoute -split ' '
+        for ($i = 0; $i -lt $parts.Count; $i++) {
+            if ($parts[$i] -eq 'via' -and ($i + 1) -lt $parts.Count) { $gw = $parts[$i + 1] }
+            if ($parts[$i] -eq 'dev' -and ($i + 1) -lt $parts.Count) { $dev = $parts[$i + 1] }
+        }
+    }
+    if ($gw -or $dev) {
+        $gwText = if ($gw) { $gw } else { 'N/A' }
+        $devText = if ($dev) { $dev } else { 'N/A' }
+        Add-Row 'Default Route' "gateway $gwText, interface $devText"
+    }
+    else {
+        Add-Row 'Default Route' 'None (no active default route)'
+    }
+
+    $operator = Get-Prop 'gsm.operator.alpha'
+    if ($operator -eq 'null') { $operator = '' }
+    Add-Row 'Network Operator' $(if ($operator) { $operator } else { 'N/A' })
+
+    $btAddr = (Get-Trim (Invoke-AdbShell @('settings', 'get', 'secure', 'bluetooth_address')))
+    if ($btAddr -and $btAddr -ne 'null' -and $btAddr -ne '02:00:00:00:00:00') {
+        Add-Term $btAddr
+        Add-Row 'Bluetooth MAC Address' $btAddr
+    }
+    else {
+        Add-Row 'Bluetooth MAC Address' 'N/A (restricted on modern Android)'
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Section: Deep Check
+# ---------------------------------------------------------------------------
+function Collect-Deep {
+    Add-Section 'Deep Check'
+
+    $pkgs = Invoke-AdbShell @('pm', 'list', 'packages', '-3')
+    $apps = @()
+    foreach ($l in (Get-Lines $pkgs)) {
+        $t = $l.Trim()
+        if ($t.StartsWith('package:')) { $apps += $t.Substring(8) }
+    }
+    $apps = @($apps | Sort-Object -Unique)
+    $appShow = $apps
+    $suffix = ''
+    if ($appShow.Count -gt 60) {
+        $suffix = ", ... (+$($appShow.Count - 60) more)"
+        $appShow = $appShow[0..59]
+    }
+    $appText = "$($apps.Count) installed"
+    if ($appShow.Count -gt 0) { $appText += ": $((Join-Lines $appShow))$suffix" }
+    Add-Row 'Third-Party Apps' $appText
+
+    $sysCount = (Get-Trim (Invoke-AdbSh 'pm list packages -s | wc -l'))
+    Add-Row 'System Packages' $(if ($sysCount) { $sysCount } else { 'N/A' })
+
+    $disabledRaw = Invoke-AdbShell @('pm', 'list', 'packages', '-d')
+    $disabled = @()
+    foreach ($l in (Get-Lines $disabledRaw)) {
+        $t = $l.Trim()
+        if ($t.StartsWith('package:')) { $disabled += $t.Substring(8) }
+    }
+    $disabled = @($disabled | Sort-Object -Unique)
+    $disabledShow = $disabled
+    $dsuffix = ''
+    if ($disabledShow.Count -gt 30) {
+        $dsuffix = ", ... (+$($disabledShow.Count - 30) more)"
+        $disabledShow = $disabledShow[0..29]
+    }
+    $disabledText = "$($disabled.Count)"
+    if ($disabledShow.Count -gt 0) { $disabledText += ": $((Join-Lines $disabledShow))$dsuffix" }
+    Add-Row 'Disabled Packages' $disabledText
+
+    $launcherRaw = Invoke-AdbSh 'cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN | tail -n 1'
+    $launcher = ''
+    foreach ($l in (Get-Lines $launcherRaw)) {
+        if ($l.Trim().Length -gt 0) { $launcher = $l.Trim() }
+    }
+    Add-Row 'Default Launcher' $(if ($launcher) { $launcher } else { 'N/A' })
+
+    $accessRaw = (Get-Trim (Invoke-AdbShell @('settings', 'get', 'secure', 'enabled_accessibility_services')))
+    if (-not $accessRaw -or $accessRaw -eq 'null') {
+        Add-Row 'Accessibility Services' 'None'
+    }
+    else {
+        $accessItems = @($accessRaw -split ':' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        Add-Row 'Accessibility Services' (Join-Lines $accessItems)
+    }
+
+    $sensorsRaw = Invoke-AdbSh "dumpsys sensorservice | grep -oE 'android\.sensor\.[a-z0-9_]+' | sort -u | head -n 30"
+    $sensors = @()
+    foreach ($l in (Get-Lines $sensorsRaw)) {
+        $t = $l.Trim()
+        if ($t.StartsWith('android.sensor.')) {
+            $sensors += ($t.Substring(15) -replace '_', ' ')
+        }
+    }
+    $sensors = @($sensors | Sort-Object -Unique)
+    $sensorText = Join-Lines $sensors
+    if (-not $sensorText) { $sensorText = 'N/A (not exposed)' }
+    Add-Row 'Sensors' $sensorText
+}
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+function Add-Finding {
+    param([string]$Level, [string]$Text)
+    $script:SummaryFindings += "[$Level] $Text"
+    if ($Level -eq 'ISSUE') { $script:SummaryIssues++ }
+    elseif ($Level -eq 'WARN') { $script:SummaryWarnings++ }
+}
+
+function Build-Summary {
+    if ($script:BatHealth -and $script:BatHealth -ne 'Good' -and $script:BatHealth -ne 'Unknown') {
+        Add-Finding 'ISSUE' "Battery health reported as '$($script:BatHealth)'"
+    }
+    if ($script:BatTempC -ne '' -and [double]$script:BatTempC -gt 45) {
+        Add-Finding 'WARN' "Battery temperature is high ($($script:BatTempC) C)"
+    }
+
+    if ($script:FreePct -match '^\d+$') {
+        $fp = [int]$script:FreePct
+        if ($fp -lt 5) { Add-Finding 'ISSUE' "Storage almost full ($fp% free)" }
+        elseif ($fp -lt 10) { Add-Finding 'WARN' "Storage low ($fp% free)" }
+    }
+
+    switch ($script:BootloaderState) {
+        'Locked' { }
+        'Locked (custom key)' { Add-Finding 'WARN' 'Bootloader is locked with a custom signing key (non-stock firmware?)' }
+        'Unlocked' { Add-Finding 'WARN' 'Bootloader is Unlocked (verified boot not stock-secure; data can be wiped/reflashed)' }
+        default { Add-Finding 'WARN' 'Bootloader state could not be determined' }
+    }
+    if ($script:SelinuxState -eq 'Permissive' -or $script:SelinuxState -eq 'Disabled') {
+        Add-Finding 'WARN' "SELinux is $($script:SelinuxState)"
+    }
+    if ("$($script:EncryptionState)".ToLowerInvariant() -eq 'unencrypted') {
+        Add-Finding 'ISSUE' 'Device storage reports as not encrypted'
+    }
+    if ($script:BuildTags -and $script:BuildTags -ne 'release-keys') {
+        Add-Finding 'WARN' "Build tags are '$($script:BuildTags)' (not release-keys)"
+    }
+    if ($script:BuildType -and $script:BuildType -ne 'user') {
+        Add-Finding 'WARN' "Build type is '$($script:BuildType)' (not user build)"
+    }
+    if ($script:RootFound -eq 1) {
+        Add-Finding 'WARN' "Root indicators detected ($($script:RootCheck -replace "`r?`n", ', '))"
+    }
+    if ($script:PatchAgeDays -ne '') {
+        if ([int]$script:PatchAgeDays -gt 730) {
+            Add-Finding 'ISSUE' "Security patch is $($script:PatchAgeDays) days old (> 2 years)"
+        }
+        elseif ([int]$script:PatchAgeDays -gt 365) {
+            Add-Finding 'WARN' "Security patch is $($script:PatchAgeDays) days old (> 1 year)"
+        }
+    }
+    if ($script:ScreenLockState -eq 'disabled') {
+        Add-Finding 'WARN' 'Screen lock appears disabled (no secure lock set)'
+    }
+    if ($script:DevOptionsState -eq '1') { Add-Finding 'INFO' 'Developer options are enabled' }
+    if ($script:AdbEnabledState -eq '1') { Add-Finding 'INFO' 'USB debugging (ADB) is enabled; turn it off when not needed' }
+    if ($script:AdminCount -gt 0) {
+        Add-Finding 'INFO' "Device administrator app(s) active: $($script:AdminCount) (review in Settings > Security)"
+    }
+
+    $verdict = 'LOOKS HEALTHY'
+    if ($script:SummaryIssues -gt 0) { $verdict = 'ATTENTION NEEDED' }
+    elseif ($script:SummaryWarnings -gt 0) { $verdict = 'REVIEW' }
+    $script:Verdict = $verdict
+
+    Add-Section 'Summary'
+    Add-Row 'Overall Verdict' $verdict
+    Add-Row 'Issues' "$($script:SummaryIssues)"
+    Add-Row 'Warnings' "$($script:SummaryWarnings)"
+    if ($script:SummaryFindings.Count -eq 0) {
+        Add-Row 'Findings' "No issues or warnings detected by droidwild's checks."
+    }
+    else {
+        foreach ($f in $script:SummaryFindings) { Add-Row 'Finding' $f }
+    }
+    $mfr = if ($script:Manufacturer) { $script:Manufacturer } else { 'Unknown' }
+    $mdl = if ($script:Model) { $script:Model } else { '' }
+    $andText = ''
+    if ($script:AndroidVersion) {
+        $apiText = if ($script:ApiLevel) { $script:ApiLevel } else { '?' }
+        $andText = " (Android $($script:AndroidVersion), API $apiText)"
+    }
+    Add-Row 'Device' "$mfr $mdl$andText"
+    $batT = if ($script:BatTempC -ne '') { $script:BatTempC } else { 'N/A' }
+    Add-Row 'Battery' "Health: $(if ($script:BatHealth) { $script:BatHealth } else { 'N/A' }), Temp: $batT C"
+    Add-Row 'Storage' "$(if ($script:FreePct -ne '') { $script:FreePct } else { 'N/A' })% free"
+    $bl = if ($script:BootloaderState) { $script:BootloaderState } else { 'Unknown' }
+    $se = if ($script:SelinuxState) { $script:SelinuxState } else { 'Unknown' }
+    $pat = if ($script:SecurityPatch) { $script:SecurityPatch } else { 'Unknown' }
+    $sl = if ($script:ScreenLockState) { $script:ScreenLockState } else { 'unknown' }
+    Add-Row 'Security' "Bootloader: $bl, SELinux: $se, Patch: $pat, Screen lock: $sl"
+    Add-Note 'This is a read-only health and configuration snapshot pulled over ADB, not a hardware stress test or a guarantee.'
+    Add-Note 'Crashes/stability logs on modern Android are not readable via ADB without root; inspect the device directly if needed.'
+}
+
+# ---------------------------------------------------------------------------
+# Redaction
+# ---------------------------------------------------------------------------
+function Protect-Line {
+    param([string]$Text)
+    $s = $Text
+    foreach ($t in $script:RedactTerms) {
+        if (-not $t) { continue }
+        $s = [regex]::Replace($s, [regex]::Escape($t), '[REDACTED]')
+    }
+    $s = [regex]::Replace($s, '\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b', '[REDACTED-UUID]')
+    $s = [regex]::Replace($s, '\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b', '[REDACTED-MAC]')
+    $s = [regex]::Replace($s, '\b(?:\d{1,3}\.){3}\d{1,3}\b', '[REDACTED-IP]')
+    return $s
+}
+
+function Apply-Redaction {
+    if (-not $Redact) { return }
+    for ($i = 0; $i -lt $script:RecValue.Count; $i++) {
+        $script:RecValue[$i] = Protect-Line $script:RecValue[$i]
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Rendering: text
+# ---------------------------------------------------------------------------
+function Build-Text {
+    param([bool]$UseColor)
+    $sb = New-Object System.Text.StringBuilder
+
+    $reset = ''; $bold = ''; $cyan = ''; $yellow = ''; $red = ''; $green = ''; $dim = ''
+    if ($UseColor) {
+        $esc = [char]27
+        $reset = "$esc[0m"
+        $bold = "$esc[1m"
+        $cyan = "$esc[1;36m"
+        $yellow = "$esc[1;33m"
+        $red = "$esc[1;31m"
+        $green = "$esc[1;32m"
+        $dim = "$esc[2m"
+    }
+
+    $bar = '=' * 80
+    $thin = '-' * 80
+    $mode = 'Full audit'
+    if ($Deep) { $mode += ' + Deep' }
+    if ($Redact) { $mode += ' + Redacted' }
+    $devLabel = $script:Serial
+    if ($Redact) { $devLabel = Protect-Line $script:Serial }
+
+    [void]$sb.AppendLine("${cyan}${bar}${reset}")
+    [void]$sb.AppendLine("${bold} $($script:AppName) v$($script:AppVersion) - Android device audit over ADB${reset}")
+    [void]$sb.AppendLine(" Generated: $($script:GenHuman)")
+    [void]$sb.AppendLine(" Device: $devLabel")
+    [void]$sb.AppendLine(" Mode: $mode")
+    [void]$sb.AppendLine("${cyan}${bar}${reset}")
+
+    foreach ($sec in $script:SectionOrder) {
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine("${cyan}[$sec]${reset}")
+        [void]$sb.AppendLine("${dim}${thin}${reset}")
+
+        $width = 1
+        for ($i = 0; $i -lt $script:RecSec.Count; $i++) {
+            if ($script:RecSec[$i] -eq $sec -and $script:RecKind[$i] -eq 'row') {
+                $len = $script:RecLabel[$i].Length
+                if ($len -gt $width) { $width = $len }
+            }
+        }
+        if ($width -gt 34) { $width = 34 }
+
+        for ($i = 0; $i -lt $script:RecSec.Count; $i++) {
+            if ($script:RecSec[$i] -ne $sec) { continue }
+            $kind = $script:RecKind[$i]
+            $label = $script:RecLabel[$i]
+            $value = $script:RecValue[$i]
+            switch ($kind) {
+                'row' {
+                    $padded = if ($label.Length -ge $width) { $label } else { $label.PadRight($width) }
+                    $vcolor = ''
+                    if ($sec -eq 'Summary' -and $label -eq 'Overall Verdict' -and $UseColor) {
+                        if ($value -like 'LOOKS HEALTHY*') { $vcolor = $green }
+                        elseif ($value -like 'REVIEW*') { $vcolor = $yellow }
+                        elseif ($value -like 'ATTENTION NEEDED*') { $vcolor = $red }
+                    }
+                    [void]$sb.AppendLine("  ${bold}${padded}${reset} : ${vcolor}${value}${reset}")
+                }
+                'note' {
+                    [void]$sb.AppendLine("  ${dim}* ${value}${reset}")
+                }
+                'sub' {
+                    [void]$sb.AppendLine('')
+                    [void]$sb.AppendLine("  ${bold}-- ${value} --${reset}")
+                }
+                'raw' {
+                    [void]$sb.AppendLine("  $value")
+                }
+            }
+        }
+    }
+
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine("${dim}Generated by $($script:AppName) v$($script:AppVersion) - read-only ADB audit; no device changes; no telemetry.${reset}")
+    [void]$sb.AppendLine("${dim}${bar}${reset}")
+    return $sb.ToString()
+}
+
+# ---------------------------------------------------------------------------
+# Rendering: JSON / CSV / HTML
+# ---------------------------------------------------------------------------
+function ConvertTo-JsonString {
+    param([string]$Text)
+    if ($null -eq $Text) { $Text = '' }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    foreach ($ch in $Text.ToCharArray()) {
+        $code = [int]$ch
+        switch ($ch) {
+            '"' { [void]$sb.Append('\"') }
+            '\' { [void]$sb.Append('\\') }
+            "`n" { [void]$sb.Append('\n') }
+            "`r" { [void]$sb.Append('\r') }
+            "`t" { [void]$sb.Append('\t') }
+            default {
+                if ($code -lt 32) { [void]$sb.Append(('\u{0:x4}' -f $code)) }
+                else { [void]$sb.Append($ch) }
+            }
+        }
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Build-Json {
+    $redactedBool = if ($Redact) { 'true' } else { 'false' }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("{`n")
+    [void]$sb.Append("  `"tool`": $(ConvertTo-JsonString $script:AppName),`n")
+    [void]$sb.Append("  `"version`": $(ConvertTo-JsonString $script:AppVersion),`n")
+    [void]$sb.Append("  `"generated`": $(ConvertTo-JsonString $script:GenIso),`n")
+    [void]$sb.Append("  `"redacted`": $redactedBool,`n")
+    [void]$sb.Append("  `"verdict`": $(ConvertTo-JsonString $script:Verdict),`n")
+    [void]$sb.Append("  `"sections`": [`n")
+    $firstSec = $true
+    foreach ($sec in $script:SectionOrder) {
+        if (-not $firstSec) { [void]$sb.Append(",`n") }
+        $firstSec = $false
+        [void]$sb.Append("    {`n")
+        [void]$sb.Append("      `"title`": $(ConvertTo-JsonString $sec),`n")
+        [void]$sb.Append("      `"items`": [`n")
+        $firstRec = $true
+        for ($i = 0; $i -lt $script:RecSec.Count; $i++) {
+            if ($script:RecSec[$i] -ne $sec) { continue }
+            if (-not $firstRec) { [void]$sb.Append(",`n") }
+            $firstRec = $false
+            [void]$sb.Append("        {`"kind`": $(ConvertTo-JsonString $script:RecKind[$i]), `"label`": $(ConvertTo-JsonString $script:RecLabel[$i]), `"value`": $(ConvertTo-JsonString $script:RecValue[$i])}")
+        }
+        [void]$sb.Append("`n      ]`n")
+        [void]$sb.Append("    }")
+    }
+    [void]$sb.Append("`n  ]`n")
+    [void]$sb.Append("}`n")
+    return $sb.ToString()
+}
+
+function ConvertTo-CsvField {
+    param([string]$Text)
+    if ($null -eq $Text) { $Text = '' }
+    return '"' + ($Text -replace '"', '""') + '"'
+}
+
+function Build-Csv {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("section,kind,label,value`n")
+    foreach ($sec in $script:SectionOrder) {
+        for ($i = 0; $i -lt $script:RecSec.Count; $i++) {
+            if ($script:RecSec[$i] -ne $sec) { continue }
+            $line = (ConvertTo-CsvField $sec) + ',' + (ConvertTo-CsvField $script:RecKind[$i]) + ',' + (ConvertTo-CsvField $script:RecLabel[$i]) + ',' + (ConvertTo-CsvField $script:RecValue[$i]) + "`n"
+            [void]$sb.Append($line)
+        }
+    }
+    return $sb.ToString()
+}
+
+function ConvertTo-HtmlText {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    return ($Text -replace '&', '&amp;' -replace '<', '&lt;' -replace '>', '&gt;' -replace '"', '&quot;')
+}
+
+function Build-Html {
+    $mode = 'Full audit'
+    if ($Deep) { $mode += ' + Deep' }
+    if ($Redact) { $mode += ' + Redacted' }
+    $devLabel = $script:Serial
+    if ($Redact) { $devLabel = Protect-Line $script:Serial }
+    $verdict = $script:Verdict
+    if (-not $verdict) { $verdict = 'N/A' }
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('<!DOCTYPE html>')
+    [void]$sb.AppendLine('<html lang="en">')
+    [void]$sb.AppendLine('<head>')
+    [void]$sb.AppendLine('<meta charset="utf-8">')
+    [void]$sb.AppendLine('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    [void]$sb.AppendLine("<title>$($script:AppName) report - $(ConvertTo-HtmlText $script:GenHuman)</title>")
+    [void]$sb.AppendLine('<style>')
+    [void]$sb.AppendLine('  :root { color-scheme: light dark; }')
+    [void]$sb.AppendLine('  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; margin: 0; padding: 24px; line-height: 1.45; }')
+    [void]$sb.AppendLine('  .wrap { max-width: 1040px; margin: 0 auto; }')
+    [void]$sb.AppendLine('  header { border-bottom: 2px solid #8884; padding-bottom: 12px; margin-bottom: 20px; }')
+    [void]$sb.AppendLine('  h1 { margin: 0 0 6px; font-size: 1.5rem; }')
+    [void]$sb.AppendLine('  .meta { font-size: 0.9rem; opacity: 0.75; }')
+    [void]$sb.AppendLine('  .verdict { display: inline-block; margin-top: 10px; padding: 4px 10px; border-radius: 999px; font-weight: 600; font-size: 0.85rem; border: 1px solid #8886; }')
+    [void]$sb.AppendLine('  section { margin: 22px 0; }')
+    [void]$sb.AppendLine('  h2 { font-size: 1.1rem; margin: 0 0 8px; border-left: 4px solid #3ddc84; padding-left: 8px; }')
+    [void]$sb.AppendLine('  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }')
+    [void]$sb.AppendLine('  td { padding: 5px 8px; border-bottom: 1px solid #8883; vertical-align: top; }')
+    [void]$sb.AppendLine('  td.label { width: 32%; font-weight: 600; white-space: normal; }')
+    [void]$sb.AppendLine('  td.value { word-break: break-word; }')
+    [void]$sb.AppendLine('  tr.note td { font-style: italic; opacity: 0.8; }')
+    [void]$sb.AppendLine('  tr.sub td { font-weight: 700; padding-top: 12px; border-bottom: none; }')
+    [void]$sb.AppendLine('  tr.raw td { opacity: 0.85; }')
+    [void]$sb.AppendLine('  footer { margin-top: 28px; padding-top: 10px; border-top: 1px solid #8884; font-size: 0.8rem; opacity: 0.7; }')
+    [void]$sb.AppendLine('</style>')
+    [void]$sb.AppendLine('</head>')
+    [void]$sb.AppendLine('<body>')
+    [void]$sb.AppendLine('<div class="wrap">')
+    [void]$sb.AppendLine('<header>')
+    [void]$sb.AppendLine("  <h1>$($script:AppName) v$($script:AppVersion) - Android device audit over ADB</h1>")
+    [void]$sb.AppendLine("  <div class=`"meta`">Generated: $(ConvertTo-HtmlText $script:GenHuman) &middot; Device: $(ConvertTo-HtmlText $devLabel) &middot; Mode: $(ConvertTo-HtmlText $mode)</div>")
+    [void]$sb.AppendLine("  <div class=`"verdict`">Verdict: $(ConvertTo-HtmlText $verdict)</div>")
+    [void]$sb.AppendLine('</header>')
+
+    foreach ($sec in $script:SectionOrder) {
+        [void]$sb.AppendLine('<section>')
+        [void]$sb.AppendLine("<h2>$(ConvertTo-HtmlText $sec)</h2>")
+        [void]$sb.AppendLine('<table>')
+        for ($i = 0; $i -lt $script:RecSec.Count; $i++) {
+            if ($script:RecSec[$i] -ne $sec) { continue }
+            $kind = $script:RecKind[$i]
+            $label = ConvertTo-HtmlText $script:RecLabel[$i]
+            $value = ConvertTo-HtmlText $script:RecValue[$i]
+            switch ($kind) {
+                'row' { [void]$sb.AppendLine("<tr><td class=`"label`">$label</td><td class=`"value`">$value</td></tr>") }
+                'note' { [void]$sb.AppendLine("<tr class=`"note`"><td colspan=`"2`">* $value</td></tr>") }
+                'sub' { [void]$sb.AppendLine("<tr class=`"sub`"><td colspan=`"2`">-- $value --</td></tr>") }
+                'raw' { [void]$sb.AppendLine("<tr class=`"raw`"><td colspan=`"2`">$value</td></tr>") }
+            }
+        }
+        [void]$sb.AppendLine('</table>')
+        [void]$sb.AppendLine('</section>')
+    }
+
+    [void]$sb.AppendLine("<footer>Generated by $($script:AppName) v$($script:AppVersion) - read-only ADB audit; no device changes; no telemetry.</footer>")
+    [void]$sb.AppendLine('</div>')
+    [void]$sb.AppendLine('</body>')
+    [void]$sb.AppendLine('</html>')
+    return $sb.ToString()
+}
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+function Write-Outputs {
+    if (-not $OutputDir) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $OutputDir)) {
+            New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+        }
+        $resolved = (Resolve-Path -LiteralPath $OutputDir).Path
+    }
+    catch {
+        Fail "could not create output directory: $OutputDir"
+    }
+
+    $base = Join-Path $resolved "$($script:AppName)-$($script:Stamp)"
+    $logFile = "$base.log"
+    $jsonFile = "$base.json"
+    $csvFile = "$base.csv"
+    $htmlFile = "$base.html"
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+    try {
+        [System.IO.File]::WriteAllText($logFile, (Build-Text $false), $utf8)
+        [System.IO.File]::WriteAllText($jsonFile, (Build-Json), $utf8)
+        [System.IO.File]::WriteAllText($csvFile, (Build-Csv), $utf8)
+        [System.IO.File]::WriteAllText($htmlFile, (Build-Html), $utf8)
+    }
+    catch {
+        Fail "failed writing report files: $($_.Exception.Message)"
+    }
+
+    Write-Output ''
+    Write-Output 'Reports written:'
+    Write-Output "  $logFile"
+    Write-Output "  $jsonFile"
+    Write-Output "  $csvFile"
+    Write-Output "  $htmlFile"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+if ($Help) { Show-Usage; exit 0 }
+if ($Version) { Write-Output "$($script:AppName) $($script:AppVersion)"; exit 0 }
+
+Find-Adb
+Detect-Device
+Collect-DeviceData
+
+Collect-Identity
+Collect-Battery
+Collect-Storage
+Collect-Security
+Collect-Hardware
+Collect-Network
+if ($Deep) { Collect-Deep }
+Build-Summary
+
+Apply-Redaction
+
+[Console]::Write((Build-Text $script:ColorOn))
+Write-Outputs
+
+if ($script:SummaryIssues -gt 0) { exit 3 }
+exit 0

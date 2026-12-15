@@ -1,0 +1,1450 @@
+#!/usr/bin/env zsh
+# droidwild - read-only Android device audit and diagnostics over ADB.
+# Built to check new, used and refurbished Android phones/tablets from
+# a macOS or Linux host (Windows counterpart: droidwild.ps1).
+#
+# Pure zsh, no dependencies beyond adb (Android Platform Tools).
+#
+# License: MIT
+
+emulate -L zsh
+
+VERSION="1.0.0"
+APP_NAME="droidwild"
+
+# ---------------------------------------------------------------------------
+# Defaults / globals
+# ---------------------------------------------------------------------------
+REDACT=0
+DEEP=0
+OUTDIR=""
+SERIAL=""
+COLOR_MODE="auto"
+COLOR_ON=0
+ADB=""
+
+STAMP="$(date '+%Y%m%d-%H%M%S')"
+GEN_HUMAN="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+GEN_ISO="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+# Report records
+typeset -a SECTION_ORDER
+typeset -A SECTION_SEEN
+CUR_SEC=""
+typeset -a REC_SEC REC_KIND REC_LABEL REC_VALUE
+
+# Redaction terms
+typeset -a REDACT_TERMS
+
+# Collected data caches
+PROPS=""
+DUMPSYS_BATTERY=""
+DUMPSYS_DISKSTATS=""
+MEMINFO=""
+CPUINFO=""
+CPU_PRESENT=""
+CPU_FREQ=""
+UPTIME_RAW=""
+WM_SIZE=""
+WM_DENSITY=""
+REFRESH_RAW=""
+GETENFORCE=""
+DF_DATA=""
+IP_ADDR=""
+IP_ROUTE=""
+WIFI_STATUS=""
+PM_FEATURES=""
+DEVICE_POLICY=""
+SETTINGS_ANDROID_ID=""
+SETTINGS_ADB_ENABLED=""
+SETTINGS_DEV_SETTINGS=""
+SETTINGS_DEVICE_NAME=""
+LOCKSCREEN_DISABLED=""
+LOCK_SCREEN_SETTING=""
+GMS_VERSION=""
+VENDING_VERSION=""
+ROOT_CHECK=""
+KERNEL_VERSION=""
+
+# Summary values
+SUMMARY_ISSUES=0
+SUMMARY_WARNINGS=0
+SUMMARY_FINDINGS=()
+DEVICE_NOTE=""
+
+# ---------------------------------------------------------------------------
+# Basic helpers
+# ---------------------------------------------------------------------------
+die() {
+  print -u2 -r -- "${APP_NAME}: $1"
+  exit 1
+}
+
+have() {
+  (( $+commands[$1] ))
+}
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  print -r -- "$s"
+}
+
+add_term() {
+  local t="$1"
+  t="$(trim "$t")"
+  [[ ${#t} -ge 3 ]] || return 0
+  [[ "$t" == "null" || "$t" == "unknown" || "$t" == "N/A" ]] && return 0
+  local existing
+  for existing in "${REDACT_TERMS[@]}"; do
+    [[ "$existing" == "$t" ]] && return 0
+  done
+  REDACT_TERMS+=("$t")
+}
+
+kv_get() {
+  local text="$1" key="$2"
+  printf '%s\n' "$text" | awk -v key="$key" '
+    BEGIN { lk = tolower(key) }
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      sub(/[ \t]+$/, "", line)
+      ll = tolower(line)
+      if (index(ll, lk ":") == 1 || index(ll, lk "=") == 1) {
+        v = substr(line, length(key) + 2)
+        sub(/^[ \t]+/, "", v)
+        print v
+        exit
+      }
+    }'
+}
+
+count_lines() {
+  awk 'END { print NR }'
+}
+
+join_lines() {
+  awk '
+    {
+      gsub(/^[ \t]+/, "")
+      gsub(/[ \t]+$/, "")
+      if ($0 == "") next
+      if (NR > 1 && printed) printf ", "
+      printf "%s", $0
+      printed = 1
+    }
+    END { if (printed) printf "\n" }'
+}
+
+# ---------------------------------------------------------------------------
+# Report record helpers
+# ---------------------------------------------------------------------------
+section() {
+  CUR_SEC="$1"
+  if [[ -z "${SECTION_SEEN[$CUR_SEC]:-}" ]]; then
+    SECTION_SEEN[$CUR_SEC]=1
+    SECTION_ORDER+=("$CUR_SEC")
+  fi
+}
+
+_sanitize_value() {
+  local v="$1"
+  v="${v//$'\n'/ }"
+  v="${v//$'\r'/ }"
+  v="${v//$'\t'/ }"
+  v="$(trim "$v")"
+  print -r -- "$v"
+}
+
+row() {
+  local label="$1" value="${2:-N/A}"
+  [[ -n "$value" ]] || value="N/A"
+  value="$(_sanitize_value "$value")"
+  REC_SEC+=("$CUR_SEC")
+  REC_KIND+=("row")
+  REC_LABEL+=("$label")
+  REC_VALUE+=("$value")
+}
+
+note() {
+  local value
+  value="$(_sanitize_value "$1")"
+  REC_SEC+=("$CUR_SEC")
+  REC_KIND+=("note")
+  REC_LABEL+=("")
+  REC_VALUE+=("$value")
+}
+
+subhead() {
+  local value
+  value="$(_sanitize_value "$1")"
+  REC_SEC+=("$CUR_SEC")
+  REC_KIND+=("sub")
+  REC_LABEL+=("")
+  REC_VALUE+=("$value")
+}
+
+raw() {
+  local value
+  value="$(_sanitize_value "$1")"
+  REC_SEC+=("$CUR_SEC")
+  REC_KIND+=("raw")
+  REC_LABEL+=("")
+  REC_VALUE+=("$value")
+}
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+usage() {
+  cat <<'EOF'
+droidwild - read-only Android audit, hardware inventory, diagnostics and
+security check over ADB, built to check new, used and refurbished Android
+phones and tablets from macOS or Linux.
+
+Usage:
+  droidwild.zsh [options]
+
+Options:
+  --deep              Include installed third-party apps, disabled packages,
+                      system app count, default launcher, accessibility
+                      services and sensor list.
+  --redact            Mask serial numbers, Android ID, device name, Wi-Fi/Bluetooth
+                      MAC addresses, IPv4 addresses and SSID identifiers.
+  -o, --output DIR    Write reports to DIR: .log, .json, .html and .csv.
+  -s, --serial ID     Use a specific device serial (default: first connected
+                      authorized device).
+  --no-color          Disable ANSI colors (also honors NO_COLOR).
+  --color             Force ANSI colors even when not writing to a TTY.
+  -h, --help          Show this help and exit.
+  -V, --version       Show version and exit.
+
+Requirements:
+  - adb (Android Platform Tools) on PATH, or set DROIDWILD_ADB to its path.
+  - Android device connected over USB (or wireless ADB after `adb connect`)
+    with USB debugging enabled and the RSA key authorized.
+  - No root required; values Android does not expose to shell users are shown
+    as N/A.
+
+Examples:
+  droidwild.zsh
+  droidwild.zsh --deep --redact
+  droidwild.zsh --output ~/Desktop/android-report
+  droidwild.zsh --serial R58M123456A
+
+Read-only by design: no settings are changed, nothing is installed, no files
+on the phone are read or written, and no network requests are made by
+droidwild itself (ADB talks to the connected device over USB or local network).
+EOF
+}
+
+parse_args() {
+  while (( $# )); do
+    case "$1" in
+      --deep) DEEP=1 ;;
+      --redact) REDACT=1 ;;
+      -o|--output)
+        shift
+        [[ -n "${1:-}" ]] || die "--output requires a directory"
+        OUTDIR="$1"
+        ;;
+      --output=*)
+        OUTDIR="${1#*=}"
+        [[ -n "$OUTDIR" ]] || die "--output requires a directory"
+        ;;
+      -s|--serial)
+        shift
+        [[ -n "${1:-}" ]] || die "--serial requires a device serial"
+        SERIAL="$1"
+        ;;
+      --serial=*)
+        SERIAL="${1#*=}"
+        [[ -n "$SERIAL" ]] || die "--serial requires a device serial"
+        ;;
+      --no-color) COLOR_MODE="never" ;;
+      --color) COLOR_MODE="always" ;;
+      -h|--help) usage; exit 0 ;;
+      -V|--version) print -r -- "${APP_NAME} ${VERSION}"; exit 0 ;;
+      --) shift; break ;;
+      -*) die "unknown option: $1 (try --help)" ;;
+      *) die "unexpected argument: $1 (try --help)" ;;
+    esac
+    shift
+  done
+  (( $# )) && die "unexpected argument: $1 (try --help)"
+}
+
+find_adb() {
+  if [[ -n "${DROIDWILD_ADB:-}" ]]; then
+    ADB="$DROIDWILD_ADB"
+  elif have adb; then
+    ADB="$(command -v adb)"
+  else
+    local c
+    for c in \
+      "$HOME/Library/Android/sdk/platform-tools/adb" \
+      "/opt/homebrew/bin/adb" \
+      "/opt/homebrew/share/android-commandlinetools/platform-tools/adb" \
+      "/usr/local/bin/adb" \
+      "$HOME/Android/Sdk/platform-tools/adb" \
+      "/usr/bin/adb"; do
+      if [[ -x "$c" ]]; then
+        ADB="$c"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$ADB" || ! -x "$ADB" ]]; then
+    die "adb not found. Install Android Platform Tools:
+  macOS (Homebrew): brew install android-platform-tools
+  Linux:            sudo apt install android-tools-adb   (or download platform-tools)
+Or set DROIDWILD_ADB=/path/to/adb and try again."
+  fi
+
+  if [[ "$COLOR_MODE" == "always" ]]; then
+    COLOR_ON=1
+  elif [[ "$COLOR_MODE" == "never" || -n "${NO_COLOR:-}" || ! -t 1 ]]; then
+    COLOR_ON=0
+  else
+    COLOR_ON=1
+  fi
+}
+
+adb_capture() {
+  local timeout="${DROIDWILD_TIMEOUT:-20}"
+  local out
+  if have perl; then
+    out="$(perl -e 'alarm shift; exec @ARGV' "$timeout" "$ADB" "$@" 2>/dev/null)"
+  else
+    out="$("$ADB" "$@" 2>/dev/null)"
+  fi
+  printf '%s' "$out" | tr -d '\r'
+}
+
+adb_shell() {
+  adb_capture -s "$SERIAL" shell "$@"
+}
+
+adb_sh() {
+  adb_capture -s "$SERIAL" shell "$1"
+}
+
+detect_device() {
+  local out line
+  out="$(adb_capture devices -l)"
+  local -a serials states
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" == "List of devices"* ]] && continue
+    [[ "$line" == \** ]] && continue
+    [[ "$line" == "adb "* ]] && continue
+    local ser st rest
+    read -r ser st rest <<< "$line"
+    [[ -n "$ser" && -n "$st" ]] || continue
+    serials+=("$ser")
+    states+=("$st")
+  done < <(printf '%s\n' "$out")
+
+  if (( ${#serials[@]} == 0 )); then
+    die "no Android device detected by adb.
+Connect the phone with a data-capable USB cable, unlock it, enable
+Developer options -> USB debugging, and accept the RSA fingerprint prompt.
+Then check: $ADB devices -l"
+  fi
+
+  if [[ -n "$SERIAL" ]]; then
+    local found=0 i
+    for (( i = 1; i <= ${#serials[@]}; i++ )); do
+      if [[ "${serials[$i]}" == "$SERIAL" ]]; then
+        found=1
+        if [[ "${states[$i]}" != "device" ]]; then
+          case "${states[$i]}" in
+            unauthorized) die "device ${SERIAL} is unauthorized. Unlock it and accept the USB debugging RSA prompt, then retry." ;;
+            offline) die "device ${SERIAL} is offline. Reconnect USB or run: $ADB reconnect offline" ;;
+            *) die "device ${SERIAL} is in state '${states[$i]}', not 'device'." ;;
+          esac
+        fi
+      fi
+    done
+    (( found )) || die "device serial '${SERIAL}' not found in: $ADB devices -l"
+    add_term "$SERIAL"
+    return
+  fi
+
+  local chosen="" chosen_i=0 i
+  local -a unauthorized offline others
+  for (( i = 1; i <= ${#serials[@]}; i++ )); do
+    if [[ "${states[$i]}" == "device" ]]; then
+      if [[ -z "$chosen" ]]; then
+        chosen="${serials[$i]}"
+        chosen_i=$i
+      fi
+    elif [[ "${states[$i]}" == "unauthorized" ]]; then
+      unauthorized+=("${serials[$i]}")
+    elif [[ "${states[$i]}" == "offline" ]]; then
+      offline+=("${serials[$i]}")
+    else
+      others+=("${serials[$i]}:${states[$i]}")
+    fi
+  done
+
+  if [[ -z "$chosen" ]]; then
+    if (( ${#unauthorized[@]} > 0 )); then
+      die "connected device is unauthorized (${(j:, :)unauthorized}).
+Unlock the phone, tap 'Allow' on the USB debugging RSA prompt, then retry.
+If no prompt appears: $ADB kill-server && $ADB start-server"
+    fi
+    if (( ${#offline[@]} > 0 )); then
+      die "connected device is offline (${(j:, :)offline}). Reconnect USB or run: $ADB reconnect offline"
+    fi
+    die "no device in 'device' state (found: ${(j:, :)others}). Check USB debugging authorization."
+  fi
+
+  SERIAL="$chosen"
+  add_term "$SERIAL"
+  if (( ${#serials[@]} > 1 )); then
+    DEVICE_NOTE="Multiple adb devices detected; using first authorized device: ${SERIAL}. Use --serial to choose another."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Android data collection
+# ---------------------------------------------------------------------------
+prop() {
+  local key="$1"
+  printf '%s\n' "$PROPS" | awk -v key="$key" '
+    {
+      if (index($0, "[" key "]: [") == 1) {
+        line = $0
+        sub(/^\[[^]]*\]: \[/, "", line)
+        sub(/\]$/, "", line)
+        print line
+        exit
+      }
+    }'
+}
+
+feature_has() {
+  printf '%s\n' "$PM_FEATURES" | grep -qx "feature:$1"
+}
+
+feature_has_any() {
+  local f
+  for f in "$@"; do
+    feature_has "$f" && return 0
+  done
+  return 1
+}
+
+feature_label() {
+  if feature_has_any "$@"; then
+    print -r -- "Yes"
+  else
+    print -r -- "Not declared"
+  fi
+}
+
+collect_device_data() {
+  PROPS="$(adb_shell getprop)"
+  DUMPSYS_BATTERY="$(adb_shell dumpsys battery)"
+  DUMPSYS_DISKSTATS="$(adb_sh "dumpsys diskstats | head -n 60")"
+  MEMINFO="$(adb_shell cat /proc/meminfo)"
+  CPUINFO="$(adb_shell cat /proc/cpuinfo)"
+  CPU_PRESENT="$(adb_shell ls /sys/devices/system/cpu)"
+  CPU_FREQ="$(adb_shell cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq)"
+  UPTIME_RAW="$(adb_shell cat /proc/uptime)"
+  KERNEL_VERSION="$(adb_shell uname -r)"
+  WM_SIZE="$(adb_shell wm size)"
+  WM_DENSITY="$(adb_shell wm density)"
+  REFRESH_RAW="$(adb_sh "dumpsys display | grep -oE 'fps=[0-9.]+' | sort -u | head -n 5")"
+  GETENFORCE="$(adb_shell getenforce)"
+  DF_DATA="$(adb_shell df -k /data)"
+  IP_ADDR="$(adb_shell ip addr)"
+  IP_ROUTE="$(adb_shell ip route)"
+  WIFI_STATUS="$(adb_shell cmd wifi status)"
+  PM_FEATURES="$(adb_shell pm list features)"
+  DEVICE_POLICY="$(adb_shell dumpsys device_policy)"
+  SETTINGS_ANDROID_ID="$(adb_shell settings get secure android_id)"
+  SETTINGS_ADB_ENABLED="$(adb_shell settings get global adb_enabled)"
+  SETTINGS_DEV_SETTINGS="$(adb_shell settings get global development_settings_enabled)"
+  SETTINGS_DEVICE_NAME="$(adb_shell settings get global device_name)"
+  LOCKSCREEN_DISABLED="$(adb_shell locksettings get-disabled)"
+  LOCK_SCREEN_SETTING="$(adb_shell settings get secure lockscreen.disabled)"
+  GMS_VERSION="$(adb_sh "dumpsys package com.google.android.gms | grep -m1 versionName")"
+  VENDING_VERSION="$(adb_sh "dumpsys package com.android.vending | grep -m1 versionName")"
+  ROOT_CHECK="$(adb_sh "command -v su 2>/dev/null; pm list packages | grep -Ei 'magisk|superuser|kernelsu|topjohnwu' 2>/dev/null")"
+
+  # Register identifiers for --redact (applied retroactively before rendering)
+  add_term "$(prop ro.serialno)"
+  add_term "$(prop ro.boot.serialno)"
+  add_term "$SETTINGS_ANDROID_ID"
+  add_term "$SETTINGS_DEVICE_NAME"
+  add_term "$(prop ro.boot.hostname)"
+  add_term "$(prop ro.boot.wifimacaddr)"
+  add_term "$(prop ro.boot.btmacaddr)"
+}
+
+# ---------------------------------------------------------------------------
+# Section: Identity
+# ---------------------------------------------------------------------------
+collect_identity() {
+  section "Identity"
+
+  local manufacturer brand model device android api build_id patch kernel baseband abi abilist
+  manufacturer="$(prop ro.product.manufacturer)"
+  brand="$(prop ro.product.brand)"
+  model="$(prop ro.product.model)"
+  device="$(prop ro.product.device)"
+  android="$(prop ro.build.version.release)"
+  api="$(prop ro.build.version.sdk)"
+  build_id="$(prop ro.build.id)"
+  patch="$(prop ro.build.version.security_patch)"
+  kernel="$KERNEL_VERSION"
+  [[ -n "$kernel" ]] || kernel="$(prop ro.kernel.version)"
+  baseband="$(prop gsm.version.baseband)"
+  abi="$(prop ro.product.cpu.abi)"
+  abilist="$(prop ro.product.cpu.abilist)"
+
+  row "Manufacturer" "$manufacturer"
+  row "Brand" "$brand"
+  row "Model" "$model"
+  row "Device Codename" "$device"
+  row "Android Version" "$android"
+  row "API Level" "$api"
+  row "Build ID" "$build_id"
+  row "Security Patch" "$patch"
+  row "Kernel" "$kernel"
+  row "Baseband" "$baseband"
+  row "ABI" "${abi}${abilist:+ (${abilist})}"
+
+  local soc_mfr soc_model chip hw_from_cpu
+  soc_mfr="$(prop ro.soc.manufacturer)"
+  soc_model="$(prop ro.soc.model)"
+  chip="$(trim "${soc_mfr} ${soc_model}")"
+  if [[ -z "$chip" ]]; then
+    chip="$(prop ro.board.platform)"
+  fi
+  if [[ -z "$chip" ]]; then
+    chip="$(prop ro.hardware)"
+  fi
+  hw_from_cpu="$(printf '%s\n' "$CPUINFO" | awk -F': ' '/^Hardware[ \t]*:/ {print $2; exit}')"
+  if [[ -z "$chip" ]]; then
+    chip="$hw_from_cpu"
+  fi
+  row "Chipset" "$chip"
+
+  local cpu_cores=""
+  if [[ -n "$CPU_PRESENT" ]]; then
+    cpu_cores="$(printf '%s\n' "$CPU_PRESENT" | grep -c '^cpu[0-9][0-9]*$')"
+  fi
+  if [[ -z "$cpu_cores" || "$cpu_cores" == 0 ]]; then
+    cpu_cores="$(printf '%s\n' "$CPUINFO" | grep -cE '^processor[[:space:]]*:')"
+  fi
+  row "CPU Cores" "$cpu_cores"
+
+  if [[ "$CPU_FREQ" == <-> && "$CPU_FREQ" -gt 0 ]]; then
+    row "Max CPU Frequency" "$(awk -v k="$CPU_FREQ" 'BEGIN { printf "%.2f GHz", k / 1000000 }')"
+  fi
+
+  local mem_total_kb mem_avail_kb mem_summary=""
+  mem_total_kb="$(printf '%s\n' "$MEMINFO" | awk '/^MemTotal:/ { print $2; exit }')"
+  mem_avail_kb="$(printf '%s\n' "$MEMINFO" | awk '/^MemAvailable:/ { print $2; exit }')"
+  if [[ -z "$mem_avail_kb" ]]; then
+    mem_avail_kb="$(printf '%s\n' "$MEMINFO" | awk '/^MemFree:/ { print $2; exit }')"
+  fi
+  if [[ "$mem_total_kb" == <-> ]]; then
+    if [[ "$mem_avail_kb" == <-> ]]; then
+      mem_summary="$(awk -v t="$mem_total_kb" -v a="$mem_avail_kb" 'BEGIN { printf "%.1f GB total, %.1f GB available (%.0f%%)", t/1048576, a/1048576, a/t*100 }')"
+    else
+      mem_summary="$(awk -v t="$mem_total_kb" 'BEGIN { printf "%.1f GB total", t/1048576 }')"
+    fi
+  fi
+  row "Memory (RAM)" "$mem_summary"
+
+  row "Serial Number" "$(prop ro.serialno)"
+  row "Android ID" "$SETTINGS_ANDROID_ID"
+  row "Device Name" "$SETTINGS_DEVICE_NAME"
+
+  local up_secs up_fmt=""
+  up_secs="$(printf '%s\n' "$UPTIME_RAW" | awk '{ print $1; exit }')"
+  if [[ "$up_secs" == <-> || "$up_secs" == <->.* ]]; then
+    up_fmt="$(awk -v s="$up_secs" 'BEGIN {
+      s = int(s); d = int(s/86400); s -= d*86400; h = int(s/3600); s -= h*3600; m = int(s/60)
+      out = ""
+      if (d > 0) out = out d " day" (d==1?"":"s") ", "
+      out = out h " hour" (h==1?"":"s") ", " m " minute" (m==1?"":"s")
+      print out
+    }')"
+  fi
+  row "Uptime" "$up_fmt"
+  row "Time Zone" "$(prop persist.sys.timezone)"
+
+  MANUFACTURER="$manufacturer"
+  MODEL="$model"
+  ANDROID_VERSION="$android"
+  API_LEVEL="$api"
+  SECURITY_PATCH="$patch"
+
+  if [[ -n "${DEVICE_NOTE:-}" ]]; then
+    note "$DEVICE_NOTE"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Section: Battery
+# ---------------------------------------------------------------------------
+collect_battery() {
+  section "Battery"
+
+  local level scale charge status_num bat_status health_num bat_health present
+  local voltage_raw voltage temp_raw temp technology counter_raw counter
+  level="$(kv_get "$DUMPSYS_BATTERY" "level")"
+  scale="$(kv_get "$DUMPSYS_BATTERY" "scale")"
+  status_num="$(kv_get "$DUMPSYS_BATTERY" "status")"
+  health_num="$(kv_get "$DUMPSYS_BATTERY" "health")"
+  present="$(kv_get "$DUMPSYS_BATTERY" "present")"
+  voltage_raw="$(kv_get "$DUMPSYS_BATTERY" "voltage")"
+  temp_raw="$(kv_get "$DUMPSYS_BATTERY" "temperature")"
+  technology="$(kv_get "$DUMPSYS_BATTERY" "technology")"
+  counter_raw="$(kv_get "$DUMPSYS_BATTERY" "charge counter")"
+
+  case "$status_num" in
+    2) bat_status="Charging" ;;
+    3) bat_status="Discharging" ;;
+    4) bat_status="Not charging" ;;
+    5) bat_status="Full" ;;
+    1) bat_status="Unknown" ;;
+    *) bat_status="${status_num:-Unknown}" ;;
+  esac
+  case "$health_num" in
+    2) bat_health="Good" ;;
+    3) bat_health="Overheat" ;;
+    4) bat_health="Dead" ;;
+    5) bat_health="Over voltage" ;;
+    6) bat_health="Unspecified failure" ;;
+    7) bat_health="Cold" ;;
+    1) bat_health="Unknown" ;;
+    *) bat_health="${health_num:-Unknown}" ;;
+  esac
+
+  if [[ "$level" == <-> ]]; then
+    if [[ "$scale" == <-> && "$scale" != 100 && "$scale" -gt 0 ]]; then
+      charge="$(awk -v l="$level" -v s="$scale" 'BEGIN { printf "%.0f%%", l/s*100 }')"
+    else
+      charge="${level}%"
+    fi
+  else
+    charge="N/A"
+  fi
+
+  local power_source="Battery"
+  [[ "$(kv_get "$DUMPSYS_BATTERY" "AC powered")" == "true" ]] && power_source="AC"
+  [[ "$(kv_get "$DUMPSYS_BATTERY" "USB powered")" == "true" ]] && power_source="USB"
+  [[ "$(kv_get "$DUMPSYS_BATTERY" "Wireless powered")" == "true" ]] && power_source="Wireless"
+
+  local temp_c="" temp_summary="N/A"
+  if [[ "$temp_raw" == <-> || "$temp_raw" == -* ]]; then
+    temp_c="$(awk -v t="$temp_raw" 'BEGIN { printf "%.1f", t / 10 }')"
+    temp_summary="${temp_c} C"
+  fi
+
+  local voltage_summary="N/A"
+  if [[ "$voltage_raw" == <-> ]]; then
+    voltage_summary="${voltage_raw} mV ($(awk -v v="$voltage_raw" 'BEGIN { printf "%.2f", v / 1000 }') V)"
+  fi
+
+  local counter_summary="N/A"
+  if [[ "$counter_raw" == <-> ]]; then
+    counter_summary="$(awk -v c="$counter_raw" 'BEGIN { printf "%.0f mAh (%d uAh)", c/1000, c }')"
+  fi
+
+  local cycles
+  cycles="$(printf '%s\n' "$DUMPSYS_BATTERY" | sed -nE 's/^[[:space:]]*[Cc]ycle[ _][Cc]ount[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | head -1)"
+
+  row "Charge Level" "$charge"
+  row "Status" "$bat_status"
+  row "Health" "$bat_health"
+  row "Power Source" "$power_source"
+  row "Temperature" "$temp_summary"
+  row "Voltage" "$voltage_summary"
+  row "Technology" "$technology"
+  row "Charge Counter" "$counter_summary"
+  row "Cycle Count" "${cycles:-N/A (not exposed by Android)}"
+  row "Present" "$present"
+
+  BAT_HEALTH="$bat_health"
+  BAT_TEMP_C="$temp_c"
+}
+
+# ---------------------------------------------------------------------------
+# Section: Storage
+# ---------------------------------------------------------------------------
+collect_storage() {
+  section "Storage"
+
+  local df_line total_k used_k avail_k use_pct
+  df_line="$(printf '%s\n' "$DF_DATA" | awk 'NF >= 5 { line=$0 } END { print line }')"
+  total_k="$(printf '%s\n' "$df_line" | awk '{ print $(NF-4) }')"
+  used_k="$(printf '%s\n' "$df_line" | awk '{ print $(NF-3) }')"
+  avail_k="$(printf '%s\n' "$df_line" | awk '{ print $(NF-2) }')"
+  use_pct="$(printf '%s\n' "$df_line" | awk '{ print $(NF-1) }')"
+
+  FREE_PCT=""
+  if [[ "$total_k" == <-> && "$used_k" == <-> && "$avail_k" == <-> && "$total_k" -gt 0 ]]; then
+    row "Storage (/data)" "$(awk -v t="$total_k" -v u="$used_k" -v a="$avail_k" -v p="$use_pct" 'BEGIN { printf "%.1f GB total, %.1f GB used (%.0f%%), %.1f GB available", t/1048576, u/1048576, u/t*100, a/1048576 }')"
+    FREE_PCT="$(awk -v a="$avail_k" -v t="$total_k" 'BEGIN { printf "%.0f", a/t*100 }')"
+    row "Space Used" "$(awk -v u="$used_k" -v t="$total_k" 'BEGIN { printf "%.1f%%", u/t*100 }')"
+    row "Free Space" "${FREE_PCT}%"
+  else
+    row "Storage (/data)" "N/A"
+    note "df -k /data did not return parsable storage numbers."
+  fi
+
+  local ds
+  ds="$(printf '%s\n' "$DUMPSYS_DISKSTATS" | grep -iE 'lifetime|written|write|emmc|ufs|trim' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+/ /g' | head -4 | join_lines)"
+  row "Disk Stats" "${ds:-N/A}"
+
+  local crypto_state crypto_type
+  crypto_state="$(prop ro.crypto.state)"
+  crypto_type="$(prop ro.crypto.type)"
+  ENCRYPTION_STATE="$crypto_state"
+
+  row "Encryption State" "${crypto_state:-Unknown}${crypto_type:+ (${crypto_type}-based)}"
+}
+
+# ---------------------------------------------------------------------------
+# Section: Security & Locks
+# ---------------------------------------------------------------------------
+collect_security() {
+  section "Security & Locks"
+
+  local vb_state flash_locked vbmeta vb_display bootloader_state
+  vb_state="$(prop ro.boot.verifiedbootstate)"
+  flash_locked="$(prop ro.boot.flash.locked)"
+  vbmeta="$(prop ro.boot.vbmeta.device_state)"
+
+  bootloader_state="Unknown"
+  if [[ "$flash_locked" == "0" || "$vbmeta" == "unlocked" || "$vb_state" == "orange" || "$vb_state" == "red" ]]; then
+    bootloader_state="Unlocked"
+  elif [[ "$vb_state" == "yellow" ]]; then
+    bootloader_state="Locked (custom key)"
+  elif [[ "$flash_locked" == "1" || "$vbmeta" == "locked" || "$vb_state" == "green" ]]; then
+    bootloader_state="Locked"
+  fi
+
+  local vb_map="$vb_state"
+  case "$vb_state" in
+    green) vb_display="green (locked, stock verified boot)" ;;
+    yellow) vb_display="yellow (locked, custom signing key)" ;;
+    orange) vb_display="orange (bootloader unlocked)" ;;
+    red) vb_display="red (verification failed / unlocked)" ;;
+    "") vb_display="N/A" ;;
+    *) vb_display="$vb_state" ;;
+  esac
+
+  local build_tags build_type selinux
+  build_tags="$(prop ro.build.tags)"
+  build_type="$(prop ro.build.type)"
+  selinux="$(trim "$GETENFORCE")"
+  [[ -n "$selinux" ]] || selinux="Unknown"
+
+  row "Bootloader" "$bootloader_state${vb_state:+ (verified boot: ${vb_state})}"
+  row "Verified Boot State" "$vb_display"
+  row "Build Tags" "${build_tags:-Unknown}"
+  row "Build Type" "${build_type:-Unknown}"
+  row "SELinux" "$selinux"
+
+  local crypto_state crypto_type
+  crypto_state="$(prop ro.crypto.state)"
+  crypto_type="$(prop ro.crypto.type)"
+  row "Encryption" "${crypto_state:-Unknown}${crypto_type:+ (${crypto_type}-based)}"
+
+  local patch patch_age_days="" patch_display patch_re
+  patch_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+  patch="$(prop ro.build.version.security_patch)"
+  if [[ "$patch" =~ $patch_re ]] && have perl; then
+    patch_age_days="$(perl -MPOSIX -MTime::Local=timelocal -e '
+      my $p = shift;
+      my ($y,$m,$d) = split(/-/, $p);
+      my $t = eval { timelocal(0,0,0,$d,$m-1,$y) };
+      if (!defined $t) { exit 1 }
+      my $days = int((time() - $t) / 86400);
+      print $days;
+    ' "$patch" 2>/dev/null)"
+  fi
+  patch_display="${patch:-Unknown}"
+  if [[ "$patch_age_days" == <-> ]]; then
+    patch_display="${patch} (${patch_age_days} days ago)"
+  fi
+  row "Security Patch" "$patch_display"
+
+  local root_lines root_found=0
+  root_lines="$(printf '%s\n' "$ROOT_CHECK" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | grep -v '^$' | head -5 | join_lines)"
+  if [[ -n "$root_lines" ]]; then
+    root_found=1
+    row "Root Indicators" "$root_lines"
+  else
+    row "Root Indicators" "None detected"
+  fi
+  local debuggable
+  debuggable="$(prop ro.debuggable)"
+  row "Build Debuggable" "${debuggable:-Unknown}"
+
+  local lock_state lock_display
+  lock_state="unknown"
+  lock_display="Unknown (not exposed to shell on this Android build)"
+  local lsd
+  lsd="$(trim "$LOCKSCREEN_DISABLED" | tr '[:upper:]' '[:lower:]')"
+  case "$lsd" in
+    true)
+      lock_state="disabled"
+      lock_display="Disabled (no secure lock set)"
+      ;;
+    false)
+      lock_state="enabled"
+      lock_display="Enabled (secure lock set)"
+      ;;
+    *)
+      case "$(trim "$LOCK_SCREEN_SETTING")" in
+        1) lock_state="disabled"; lock_display="Disabled (lockscreen.disabled=1)" ;;
+        0) lock_state="enabled"; lock_display="Enabled (lockscreen.disabled=0)" ;;
+      esac
+      ;;
+  esac
+  row "Screen Lock" "$lock_display"
+
+  local admins admin_display admin_count
+  admins="$(printf '%s\n' "$DEVICE_POLICY" | sed -nE 's/.*ComponentInfo\{([^}]*)\}.*/\1/p' | sort -u)"
+  admin_count=0
+  [[ -n "$admins" ]] && admin_count="$(printf '%s\n' "$admins" | count_lines)"
+  admin_display="$(printf '%s\n' "$admins" | head -6 | join_lines)"
+  if [[ -n "$admin_display" ]]; then
+    row "Device Admin Apps" "${admin_count}: ${admin_display}"
+  else
+    row "Device Admin Apps" "None detected"
+  fi
+
+  local dev_opts adb_enabled
+  dev_opts="$(trim "$SETTINGS_DEV_SETTINGS")"
+  adb_enabled="$(trim "$SETTINGS_ADB_ENABLED")"
+  local dev_display adb_display
+  case "$dev_opts" in
+    1) dev_display="Enabled" ;;
+    0) dev_display="Disabled" ;;
+    *) dev_display="${dev_opts:-Unknown}" ;;
+  esac
+  case "$adb_enabled" in
+    1) adb_display="Enabled" ;;
+    0) adb_display="Disabled" ;;
+    *) adb_display="${adb_enabled:-Unknown}" ;;
+  esac
+  row "Developer Options" "$dev_display"
+  row "USB Debugging (ADB)" "$adb_display"
+
+  local gms ver vending vver
+  gms="$(kv_get "$GMS_VERSION" "versionName")"
+  [[ -n "$gms" ]] || gms="$(printf '%s' "$GMS_VERSION" | sed -nE 's/.*versionName=([^[:space:]]+).*/\1/p' | head -1)"
+  ver="$(kv_get "$VENDING_VERSION" "versionName")"
+  [[ -n "$ver" ]] || ver="$(printf '%s' "$VENDING_VERSION" | sed -nE 's/.*versionName=([^[:space:]]+).*/\1/p' | head -1)"
+  row "Google Play Services" "${gms:-Not installed or unavailable}"
+  row "Google Play Store" "${ver:-Not installed or unavailable}"
+
+  note "Play Protect status, Google account, and FRP state are not exposed to ADB without signing in; verify on-device."
+  note "Sensitive hardware IDs (IMEI/MEID) are intentionally not queried; Android restricts them to privileged apps."
+
+  BOOTLOADER_STATE="$bootloader_state"
+  SELINUX_STATE="$selinux"
+  BUILD_TAGS="$build_tags"
+  BUILD_TYPE="$build_type"
+  PATCH_AGE_DAYS="$patch_age_days"
+  ROOT_FOUND="$root_found"
+  SCREEN_LOCK_STATE="$lock_state"
+  DEV_OPTIONS_STATE="$dev_opts"
+  ADB_ENABLED_STATE="$adb_enabled"
+  ADMIN_COUNT="$admin_count"
+}
+
+# ---------------------------------------------------------------------------
+# Section: Display & Hardware
+# ---------------------------------------------------------------------------
+collect_hardware() {
+  section "Display & Hardware"
+
+  local phys_size over_size phys_density over_density
+  phys_size="$(printf '%s\n' "$WM_SIZE" | sed -nE 's/^Physical size:[[:space:]]*//p' | head -1)"
+  over_size="$(printf '%s\n' "$WM_SIZE" | sed -nE 's/^Override size:[[:space:]]*//p' | head -1)"
+  phys_density="$(printf '%s\n' "$WM_DENSITY" | sed -nE 's/^Physical density:[[:space:]]*//p' | head -1)"
+  over_density="$(printf '%s\n' "$WM_DENSITY" | sed -nE 's/^Override density:[[:space:]]*//p' | head -1)"
+
+  row "Screen Resolution" "${phys_size:-N/A}${over_size:+ (override: ${over_size})}"
+  row "Screen Density" "${phys_density:+${phys_density} dpi}${over_density:+ (override: ${over_density} dpi)}"
+
+  local refresh_rates
+  refresh_rates="$(printf '%s\n' "$REFRESH_RAW" | sed -nE 's/.*fps=([0-9]+).*/\1/p' | sort -nu | awk '{printf "%s%s", (NR>1?", ":""), $1} END {if (NR>0) print " Hz"}')"
+  [[ -n "$refresh_rates" ]] || refresh_rates="N/A (not reported)"
+  row "Refresh Rates" "$refresh_rates"
+
+  row "Camera" "$(feature_label android.hardware.camera android.hardware.camera.any)"
+  row "Front Camera" "$(feature_label android.hardware.camera.front)"
+  row "Camera Flash" "$(feature_label android.hardware.camera.flash)"
+  row "NFC" "$(feature_label android.hardware.nfc)"
+  row "Bluetooth LE" "$(feature_label android.hardware.bluetooth_le)"
+  row "Wi-Fi" "$(feature_label android.hardware.wifi)"
+  row "Cellular Radio" "$(feature_label android.hardware.telephony android.hardware.telephony.gsm)"
+  row "GPS" "$(feature_label android.hardware.location.gps)"
+  row "Fingerprint Sensor" "$(feature_label android.hardware.fingerprint)"
+  row "USB Host" "$(feature_label android.hardware.usb.host)"
+}
+
+# ---------------------------------------------------------------------------
+# Section: Network
+# ---------------------------------------------------------------------------
+collect_network() {
+  section "Network"
+
+  local wifi_summary wifi_mac ssid
+  ssid="$(printf '%s\n' "$WIFI_STATUS" | sed -nE 's/.*connected to "([^"]+)".*/\1/p' | head -1)"
+  if [[ -z "$ssid" ]]; then
+    ssid="$(printf '%s\n' "$WIFI_STATUS" | sed -nE 's/.*SSID[:=][[:space:]]*"?([^",]+)"?.*/\1/p' | head -1)"
+  fi
+  [[ -n "$ssid" ]] && add_term "$ssid"
+
+  wifi_summary="$(printf '%s\n' "$WIFI_STATUS" | grep -iE 'wifi is|connected to|ssid|disabled|enabled' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+/ /g' | head -3 | join_lines)"
+  row "Wi-Fi Status" "${wifi_summary:-N/A (cmd wifi status unavailable)}"
+
+  wifi_mac="$(printf '%s\n' "$IP_ADDR" | awk '
+    /^[0-9]+: wlan0([:@]|$)/ { inw=1; next }
+    inw && /^[0-9]+: / { inw=0 }
+    inw && /link\/ether/ { print $2; exit }
+  ')"
+  [[ -n "$wifi_mac" ]] && add_term "$wifi_mac"
+  row "Wi-Fi MAC Address" "${wifi_mac:-N/A}"
+
+  local ipv4s
+  ipv4s="$(printf '%s\n' "$IP_ADDR" | awk '
+    /^[0-9]+: / {
+      line = $0
+      sub(/^[0-9]+: /, "", line)
+      sub(/:.*/, "", line)
+      sub(/@.*/, "", line)
+      iface = line
+      next
+    }
+    /^[[:space:]]+inet / {
+      if (iface != "lo") print iface ": " $2
+    }
+  ' | join_lines)"
+  row "IPv4 Addresses" "${ipv4s:-N/A}"
+
+  local def_route gw dev
+  def_route="$(printf '%s\n' "$IP_ROUTE" | awk '/^default / { print; exit }' | sed -E 's/[[:space:]]+/ /g')"
+  gw="$(printf '%s\n' "$def_route" | awk '{ for (i=1; i<=NF; i++) if ($i == "via") { print $(i+1); exit } }')"
+  dev="$(printf '%s\n' "$def_route" | awk '{ for (i=1; i<=NF; i++) if ($i == "dev") { print $(i+1); exit } }')"
+  if [[ -n "$gw" || -n "$dev" ]]; then
+    row "Default Route" "gateway ${gw:-N/A}, interface ${dev:-N/A}"
+  else
+    row "Default Route" "None (no active default route)"
+  fi
+
+  local operator
+  operator="$(prop gsm.operator.alpha)"
+  [[ "$operator" == "null" ]] && operator=""
+  row "Network Operator" "${operator:-N/A}"
+
+  local bt_addr
+  bt_addr="$(adb_shell settings get secure bluetooth_address)"
+  bt_addr="$(trim "$bt_addr")"
+  if [[ -n "$bt_addr" && "$bt_addr" != "null" && "$bt_addr" != "02:00:00:00:00:00" ]]; then
+    add_term "$bt_addr"
+    row "Bluetooth MAC Address" "$bt_addr"
+  else
+    row "Bluetooth MAC Address" "N/A (restricted on modern Android)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Section: Deep Check
+# ---------------------------------------------------------------------------
+collect_deep() {
+  section "Deep Check"
+
+  local pkgs all_apps app_count app_show
+  pkgs="$(adb_shell pm list packages -3)"
+  all_apps="$(printf '%s\n' "$pkgs" | sed -nE 's/^package://p' | sort -u)"
+  app_count=0
+  [[ -n "$all_apps" ]] && app_count="$(printf '%s\n' "$all_apps" | count_lines)"
+  app_show="$(printf '%s\n' "$all_apps" | head -60 | join_lines)"
+  if (( app_count > 60 )); then
+    app_show+=", ... (+$((app_count - 60)) more)"
+  fi
+  row "Third-Party Apps" "${app_count} installed${app_show:+: ${app_show}}"
+
+  local sys_count
+  sys_count="$(trim "$(adb_sh "pm list packages -s | wc -l")")"
+  row "System Packages" "${sys_count:-N/A}"
+
+  local disabled_pkgs disabled_count disabled_show
+  disabled_pkgs="$(adb_shell pm list packages -d)"
+  disabled_show="$(printf '%s\n' "$disabled_pkgs" | sed -nE 's/^package://p' | sort -u)"
+  disabled_count=0
+  [[ -n "$disabled_show" ]] && disabled_count="$(printf '%s\n' "$disabled_show" | count_lines)"
+  local disabled_list
+  disabled_list="$(printf '%s\n' "$disabled_show" | head -30 | join_lines)"
+  if (( disabled_count > 30 )); then
+    disabled_list+=", ... (+$((disabled_count - 30)) more)"
+  fi
+  row "Disabled Packages" "${disabled_count}${disabled_list:+: ${disabled_list}}"
+
+  local launcher
+  launcher="$(adb_sh "cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN | tail -n 1" | awk 'NF { line=$0 } END { if (line != "") print line }')"
+  launcher="$(trim "$launcher")"
+  row "Default Launcher" "${launcher:-N/A}"
+
+  local access_raw access_display
+  access_raw="$(adb_shell settings get secure enabled_accessibility_services)"
+  access_raw="$(trim "$access_raw")"
+  if [[ -z "$access_raw" || "$access_raw" == "null" ]]; then
+    access_display="None"
+  else
+    access_display="$(printf '%s' "$access_raw" | tr ':' '\n' | join_lines)"
+  fi
+  row "Accessibility Services" "$access_display"
+
+  local sensors_raw sensors_display
+  sensors_raw="$(adb_sh "dumpsys sensorservice | grep -oE 'android\\.sensor\\.[a-z0-9_]+' | sort -u | head -n 30")"
+  sensors_display="$(printf '%s\n' "$sensors_raw" | sed -nE 's/^android\.sensor\.//p' | tr '_' ' ' | sort -u | join_lines)"
+  row "Sensors" "${sensors_display:-N/A (not exposed)}"
+}
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+add_finding() {
+  local level="$1" text="$2"
+  SUMMARY_FINDINGS+=("[${level}] ${text}")
+  if [[ "$level" == "ISSUE" ]]; then
+    (( SUMMARY_ISSUES++ ))
+  elif [[ "$level" == "WARN" ]]; then
+    (( SUMMARY_WARNINGS++ ))
+  fi
+}
+
+build_summary() {
+  if [[ -n "${BAT_HEALTH:-}" && "${BAT_HEALTH}" != "Good" && "${BAT_HEALTH}" != "Unknown" ]]; then
+    add_finding "ISSUE" "Battery health reported as '${BAT_HEALTH}'"
+  fi
+  if [[ "${BAT_TEMP_C:-}" == <->* ]] && (( ${BAT_TEMP_C%%.*} > 45 )); then
+    add_finding "WARN" "Battery temperature is high (${BAT_TEMP_C} C)"
+  fi
+
+  if [[ "${FREE_PCT:-}" == <-> ]]; then
+    if (( FREE_PCT < 5 )); then
+      add_finding "ISSUE" "Storage almost full (${FREE_PCT}% free)"
+    elif (( FREE_PCT < 10 )); then
+      add_finding "WARN" "Storage low (${FREE_PCT}% free)"
+    fi
+  fi
+
+  case "${BOOTLOADER_STATE:-}" in
+    Locked) ;;
+    "Locked (custom key)") add_finding "WARN" "Bootloader is locked with a custom signing key (non-stock firmware?)" ;;
+    Unlocked) add_finding "WARN" "Bootloader is Unlocked (verified boot not stock-secure; data can be wiped/reflashed)" ;;
+    *) add_finding "WARN" "Bootloader state could not be determined" ;;
+  esac
+
+  if [[ "${SELINUX_STATE:-}" == "Permissive" || "${SELINUX_STATE:-}" == "Disabled" ]]; then
+    add_finding "WARN" "SELinux is ${SELINUX_STATE}"
+  fi
+
+  case "$(printf '%s' "${ENCRYPTION_STATE:-}" | tr '[:upper:]' '[:lower:]')" in
+    encrypted) ;;
+    unencrypted) add_finding "ISSUE" "Device storage reports as not encrypted" ;;
+  esac
+
+  if [[ -n "${BUILD_TAGS:-}" && "${BUILD_TAGS}" != "release-keys" ]]; then
+    add_finding "WARN" "Build tags are '${BUILD_TAGS}' (not release-keys)"
+  fi
+  if [[ -n "${BUILD_TYPE:-}" && "${BUILD_TYPE}" != "user" ]]; then
+    add_finding "WARN" "Build type is '${BUILD_TYPE}' (not user build)"
+  fi
+  if [[ "${ROOT_FOUND:-0}" == "1" ]]; then
+    add_finding "WARN" "Root indicators detected (${ROOT_CHECK//$'\n'/, })"
+  fi
+  if [[ "${PATCH_AGE_DAYS:-}" == <-> ]]; then
+    if (( PATCH_AGE_DAYS > 730 )); then
+      add_finding "ISSUE" "Security patch is ${PATCH_AGE_DAYS} days old (> 2 years)"
+    elif (( PATCH_AGE_DAYS > 365 )); then
+      add_finding "WARN" "Security patch is ${PATCH_AGE_DAYS} days old (> 1 year)"
+    fi
+  fi
+  if [[ "${SCREEN_LOCK_STATE:-}" == "disabled" ]]; then
+    add_finding "WARN" "Screen lock appears disabled (no secure lock set)"
+  fi
+  if [[ "${DEV_OPTIONS_STATE:-}" == "1" ]]; then
+    add_finding "INFO" "Developer options are enabled"
+  fi
+  if [[ "${ADB_ENABLED_STATE:-}" == "1" ]]; then
+    add_finding "INFO" "USB debugging (ADB) is enabled; turn it off when not needed"
+  fi
+  if [[ "${ADMIN_COUNT:-0}" =~ ^[0-9]+$ ]] && (( ADMIN_COUNT > 0 )); then
+    add_finding "INFO" "Device administrator app(s) active: ${ADMIN_COUNT} (review in Settings > Security)"
+  fi
+
+  local verdict
+  if (( SUMMARY_ISSUES > 0 )); then
+    verdict="ATTENTION NEEDED"
+  elif (( SUMMARY_WARNINGS > 0 )); then
+    verdict="REVIEW"
+  else
+    verdict="LOOKS HEALTHY"
+  fi
+  VERDICT="$verdict"
+
+  section "Summary"
+  row "Overall Verdict" "$verdict"
+  row "Issues" "${SUMMARY_ISSUES}"
+  row "Warnings" "${SUMMARY_WARNINGS}"
+  if (( ${#SUMMARY_FINDINGS[@]} == 0 )); then
+    row "Findings" "No issues or warnings detected by droidwild's checks."
+  else
+    local f
+    for f in "${SUMMARY_FINDINGS[@]}"; do
+      row "Finding" "$f"
+    done
+  fi
+  row "Device" "${MANUFACTURER:-Unknown} ${MODEL:-}${ANDROID_VERSION:+ (Android ${ANDROID_VERSION}, API ${API_LEVEL:-?})}"
+  row "Battery" "Health: ${BAT_HEALTH:-N/A}, Temp: ${BAT_TEMP_C:-N/A} C"
+  row "Storage" "${FREE_PCT:-N/A}% free"
+  row "Security" "Bootloader: ${BOOTLOADER_STATE:-Unknown}, SELinux: ${SELINUX_STATE:-Unknown}, Patch: ${SECURITY_PATCH:-Unknown}, Screen lock: ${SCREEN_LOCK_STATE:-unknown}"
+  note "This is a read-only health and configuration snapshot pulled over ADB, not a hardware stress test or a guarantee."
+  note "Crashes/stability logs on modern Android are not readable via ADB without root; inspect the device directly if needed."
+}
+
+# ---------------------------------------------------------------------------
+# Redaction
+# ---------------------------------------------------------------------------
+redact_line() {
+  local s="$1" t
+  for t in "${REDACT_TERMS[@]}"; do
+    [[ -n "$t" ]] || continue
+    s="${s//"$t"/[REDACTED]}"
+  done
+  s="$(printf '%s' "$s" | perl -0777 -pe '
+    s/\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b/[REDACTED-UUID]/g;
+    s/\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/[REDACTED-MAC]/g;
+    s/\b(?:\d{1,3}\.){3}\d{1,3}\b/[REDACTED-IP]/g;
+  ' 2>/dev/null)"
+  print -r -- "$s"
+}
+
+apply_redaction() {
+  (( REDACT )) || return 0
+  local i
+  for (( i = 1; i <= ${#REC_VALUE[@]}; i++ )); do
+    REC_VALUE[$i]="$(redact_line "${REC_VALUE[$i]}")"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Rendering: text
+# ---------------------------------------------------------------------------
+_build_text() {
+  local color="$1"
+  local reset="" bold="" cyan="" yellow="" red="" dim="" green=""
+  if (( color )); then
+    reset=$'\e[0m'
+    bold=$'\e[1m'
+    cyan=$'\e[1;36m'
+    yellow=$'\e[1;33m'
+    red=$'\e[1;31m'
+    green=$'\e[1;32m'
+    dim=$'\e[2m'
+  fi
+
+  local bar="================================================================================"
+  local thin="--------------------------------------------------------------------------------"
+  local mode="Full audit"
+  local dev_label="$SERIAL"
+  (( DEEP )) && mode+=" + Deep"
+  (( REDACT )) && mode+=" + Redacted"
+  (( REDACT )) && dev_label="$(redact_line "$SERIAL")"
+
+  printf '%s\n' "${cyan}${bar}${reset}"
+  printf '%s\n' "${bold} ${APP_NAME} v${VERSION} - Android device audit over ADB${reset}"
+  printf '%s\n' " Generated: ${GEN_HUMAN}"
+  printf '%s\n' " Device: ${dev_label}"
+  printf '%s\n' " Mode: ${mode}"
+  printf '%s\n' "${cyan}${bar}${reset}"
+
+  local sec i width label value padded kind vcolor
+  for sec in "${SECTION_ORDER[@]}"; do
+    printf '\n%s\n' "${cyan}[${sec}]${reset}"
+    printf '%s\n' "${dim}${thin}${reset}"
+
+    width=0
+    for (( i = 1; i <= ${#REC_SEC[@]}; i++ )); do
+      if [[ "${REC_SEC[$i]}" == "$sec" && "${REC_KIND[$i]}" == "row" ]]; then
+        if (( ${#REC_LABEL[$i]} > width )); then
+          width=${#REC_LABEL[$i]}
+        fi
+      fi
+    done
+    (( width > 34 )) && width=34
+    (( width < 1 )) && width=1
+
+    for (( i = 1; i <= ${#REC_SEC[@]}; i++ )); do
+      [[ "${REC_SEC[$i]}" == "$sec" ]] || continue
+      kind="${REC_KIND[$i]}"
+      label="${REC_LABEL[$i]}"
+      value="${REC_VALUE[$i]}"
+      case "$kind" in
+        row)
+          padded="$(printf '%-*s' "$width" "$label")"
+          vcolor=""
+          if [[ "$sec" == "Summary" && "$label" == "Overall Verdict" ]] && (( color )); then
+            case "$value" in
+              "LOOKS HEALTHY"*) vcolor="$green" ;;
+              "REVIEW"*) vcolor="$yellow" ;;
+              "ATTENTION NEEDED"*) vcolor="$red" ;;
+            esac
+          fi
+          printf '  %s%s%s : %s%s%s\n' "${bold}" "$padded" "${reset}" "$vcolor" "$value" "${reset}"
+          ;;
+        note)
+          printf '  %s* %s%s\n' "${dim}" "$value" "${reset}"
+          ;;
+        sub)
+          printf '\n  %s-- %s --%s\n' "${bold}" "$value" "${reset}"
+          ;;
+        raw)
+          printf '  %s\n' "$value"
+          ;;
+      esac
+    done
+  done
+
+  printf '\n%s\n' "${dim}Generated by ${APP_NAME} v${VERSION} - read-only ADB audit; no device changes; no telemetry.${reset}"
+  printf '%s\n' "${dim}${bar}${reset}"
+}
+
+# ---------------------------------------------------------------------------
+# Rendering: JSON / CSV / HTML
+# ---------------------------------------------------------------------------
+json_escape() {
+  printf '%s' "$1" | perl -0777 -pe '
+    s/\\/\\\\/g;
+    s/"/\\"/g;
+    s/\r//g;
+    s/\t/\\t/g;
+    s/\n/\\n/g;
+    s/([\x00-\x08\x0b\x0c\x0e-\x1f])/sprintf("\\u%04x", ord($1))/ge;
+  '
+}
+
+_build_json() {
+  local redacted_bool="false"
+  (( REDACT )) && redacted_bool="true"
+
+  printf '{\n'
+  printf '  "tool": "%s",\n' "$APP_NAME"
+  printf '  "version": "%s",\n' "$VERSION"
+  printf '  "generated": "%s",\n' "$GEN_ISO"
+  printf '  "redacted": %s,\n' "$redacted_bool"
+  printf '  "verdict": "%s",\n' "$(json_escape "${VERDICT:-}")"
+  printf '  "sections": [\n'
+
+  local sec i first_sec=1 first_rec
+  for sec in "${SECTION_ORDER[@]}"; do
+    (( first_sec )) || printf ',\n'
+    first_sec=0
+    printf '    {\n'
+    printf '      "title": "%s",\n' "$(json_escape "$sec")"
+    printf '      "items": [\n'
+    first_rec=1
+    for (( i = 1; i <= ${#REC_SEC[@]}; i++ )); do
+      [[ "${REC_SEC[$i]}" == "$sec" ]] || continue
+      (( first_rec )) || printf ',\n'
+      first_rec=0
+      printf '        {"kind": "%s", "label": "%s", "value": "%s"}' \
+        "$(json_escape "${REC_KIND[$i]}")" \
+        "$(json_escape "${REC_LABEL[$i]}")" \
+        "$(json_escape "${REC_VALUE[$i]}")"
+    done
+    printf '\n      ]\n'
+    printf '    }'
+  done
+  printf '\n  ]\n'
+  printf '}\n'
+}
+
+csv_escape() {
+  local s="$1"
+  s="${s//\"/\"\"}"
+  printf '"%s"' "$s"
+}
+
+_build_csv() {
+  printf 'section,kind,label,value\n'
+  local sec i
+  for sec in "${SECTION_ORDER[@]}"; do
+    for (( i = 1; i <= ${#REC_SEC[@]}; i++ )); do
+      [[ "${REC_SEC[$i]}" == "$sec" ]] || continue
+      printf '%s,%s,%s,%s\n' \
+        "$(csv_escape "$sec")" \
+        "$(csv_escape "${REC_KIND[$i]}")" \
+        "$(csv_escape "${REC_LABEL[$i]}")" \
+        "$(csv_escape "${REC_VALUE[$i]}")"
+    done
+  done
+}
+
+html_escape() {
+  printf '%s' "$1" | perl -0777 -pe '
+    s/&/&amp;/g;
+    s/</&lt;/g;
+    s/>/&gt;/g;
+    s/"/&quot;/g;
+  '
+}
+
+_build_html() {
+  local mode="Full audit"
+  local dev_label="$SERIAL"
+  (( DEEP )) && mode+=" + Deep"
+  (( REDACT )) && mode+=" + Redacted"
+  (( REDACT )) && dev_label="$(redact_line "$SERIAL")"
+
+  cat <<EOF
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${APP_NAME} report - $(html_escape "${GEN_HUMAN}")</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; margin: 0; padding: 24px; line-height: 1.45; }
+  .wrap { max-width: 1040px; margin: 0 auto; }
+  header { border-bottom: 2px solid #8884; padding-bottom: 12px; margin-bottom: 20px; }
+  h1 { margin: 0 0 6px; font-size: 1.5rem; }
+  .meta { font-size: 0.9rem; opacity: 0.75; }
+  .verdict { display: inline-block; margin-top: 10px; padding: 4px 10px; border-radius: 999px; font-weight: 600; font-size: 0.85rem; border: 1px solid #8886; }
+  section { margin: 22px 0; }
+  h2 { font-size: 1.1rem; margin: 0 0 8px; border-left: 4px solid #3ddc84; padding-left: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+  td { padding: 5px 8px; border-bottom: 1px solid #8883; vertical-align: top; }
+  td.label { width: 32%; font-weight: 600; white-space: normal; }
+  td.value { word-break: break-word; }
+  tr.note td { font-style: italic; opacity: 0.8; }
+  tr.sub td { font-weight: 700; padding-top: 12px; border-bottom: none; }
+  tr.raw td { opacity: 0.85; }
+  footer { margin-top: 28px; padding-top: 10px; border-top: 1px solid #8884; font-size: 0.8rem; opacity: 0.7; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>${APP_NAME} v${VERSION} - Android device audit over ADB</h1>
+  <div class="meta">Generated: $(html_escape "${GEN_HUMAN}") &middot; Device: $(html_escape "${dev_label}") &middot; Mode: $(html_escape "$mode")</div>
+  <div class="verdict">Verdict: $(html_escape "${VERDICT:-N/A}")</div>
+</header>
+EOF
+
+  local sec i kind label value
+  for sec in "${SECTION_ORDER[@]}"; do
+    printf '<section>\n<h2>%s</h2>\n<table>\n' "$(html_escape "$sec")"
+    for (( i = 1; i <= ${#REC_SEC[@]}; i++ )); do
+      [[ "${REC_SEC[$i]}" == "$sec" ]] || continue
+      kind="${REC_KIND[$i]}"
+      label="${REC_LABEL[$i]}"
+      value="${REC_VALUE[$i]}"
+      case "$kind" in
+        row)
+          printf '<tr><td class="label">%s</td><td class="value">%s</td></tr>\n' \
+            "$(html_escape "$label")" "$(html_escape "$value")"
+          ;;
+        note)
+          printf '<tr class="note"><td colspan="2">* %s</td></tr>\n' "$(html_escape "$value")"
+          ;;
+        sub)
+          printf '<tr class="sub"><td colspan="2">-- %s --</td></tr>\n' "$(html_escape "$value")"
+          ;;
+        raw)
+          printf '<tr class="raw"><td colspan="2">%s</td></tr>\n' "$(html_escape "$value")"
+          ;;
+      esac
+    done
+    printf '</table>\n</section>\n'
+  done
+
+  cat <<EOF
+<footer>Generated by ${APP_NAME} v${VERSION} - read-only ADB audit; no device changes; no telemetry.</footer>
+</div>
+</body>
+</html>
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+write_outputs() {
+  [[ -n "$OUTDIR" ]] || return 0
+
+  if ! mkdir -p -- "$OUTDIR" 2>/dev/null; then
+    die "could not create output directory: $OUTDIR"
+  fi
+
+  local base="${OUTDIR%/}/${APP_NAME}-${STAMP}"
+  local log_file="${base}.log"
+  local json_file="${base}.json"
+  local csv_file="${base}.csv"
+  local html_file="${base}.html"
+
+  _build_text 0 > "$log_file" || die "failed writing $log_file"
+  _build_json > "$json_file" || die "failed writing $json_file"
+  _build_csv > "$csv_file" || die "failed writing $csv_file"
+  _build_html > "$html_file" || die "failed writing $html_file"
+
+  print ""
+  print -r -- "Reports written:"
+  print -r -- "  $log_file"
+  print -r -- "  $json_file"
+  print -r -- "  $csv_file"
+  print -r -- "  $html_file"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+  parse_args "$@"
+  find_adb
+  detect_device
+  collect_device_data
+
+  collect_identity
+  collect_battery
+  collect_storage
+  collect_security
+  collect_hardware
+  collect_network
+  if (( DEEP )); then
+    collect_deep
+  fi
+  build_summary
+
+  apply_redaction
+
+  _build_text "$COLOR_ON"
+  write_outputs
+
+  if (( SUMMARY_ISSUES > 0 )); then
+    exit 3
+  fi
+  exit 0
+}
+
+main "$@"

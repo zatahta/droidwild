@@ -1,0 +1,106 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint-and-mock:
+    name: Syntax + mock ADB smoke tests (zsh + PowerShell)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
+
+      - name: Parse check (zsh)
+        run: zsh -n droidwild.zsh
+
+      - name: Parse check (PowerShell)
+        shell: pwsh
+        run: |
+          $t = $null; $e = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./droidwild.ps1).Path, [ref]$t, [ref]$e)
+          if ($e.Count -gt 0) {
+            $e | ForEach-Object { Write-Host ("{0}:{1} {2}" -f $_.Extent.StartLineNumber, $_.Extent.StartColumnNumber, $_.Message) }
+            throw "Parse errors found"
+          }
+          Write-Host "PowerShell parse OK"
+
+      - name: Enforce ASCII-only scripts
+        run: |
+          python3 - <<'PY'
+          for path in ("droidwild.zsh", "droidwild.ps1", "install.sh", "install.ps1", "dw.cmd"):
+              data = open(path, "rb").read()
+              bad = [b for b in data if b > 127 or (b < 32 and b not in (9, 10, 13))]
+              if bad:
+                  raise SystemExit(f"Non-ASCII or control bytes in {path}: {len(bad)}")
+          print("ASCII OK")
+          PY
+
+      - name: Install short command shim (macOS/Linux installer)
+        run: |
+          chmod +x droidwild.zsh tests/mock-adb.sh install.sh
+          ./install.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          test -L "$RUNNER_TEMP/bin/dw"
+
+      - name: Smoke audit with mock adb (zsh)
+        run: |
+          export DROIDWILD_ADB="$PWD/tests/mock-adb.sh"
+          "$RUNNER_TEMP/bin/dw" --deep --no-color --output out-zsh
+          ./droidwild.zsh --deep --redact --no-color --output out-zsh-redact
+          python3 - <<'PY'
+          import glob, json, csv
+          for pattern in ("out-zsh/*.json", "out-zsh-redact/*.json"):
+              files = glob.glob(pattern)
+              assert files, f"missing JSON for {pattern}"
+              d = json.load(open(files[0]))
+              assert d["tool"] == "droidwild"
+              assert len(d["sections"]) >= 8
+          red = json.load(open(glob.glob("out-zsh-redact/*.json")[0]))
+          assert red["redacted"] is True
+          for p in ("out-zsh/*.html", "out-zsh/*.csv", "out-zsh/*.log"):
+              assert glob.glob(p), f"missing {p}"
+          for f in glob.glob("out-zsh-redact/*"):
+              text = open(f).read()
+              for leak in ("R58MFAKE12345", "a1b2c3d4e5f60718", "Pixel 7 Test Phone", "aa:bb:cc:11:22:33", "192.168.1.55"):
+                  assert leak not in text, f"redaction leak {leak} in {f}"
+          print("zsh mock reports OK")
+          PY
+
+      - name: Smoke audit with mock adb (PowerShell)
+        shell: pwsh
+        run: |
+          $env:DROIDWILD_ADB = (Join-Path $PWD "tests/mock-adb.sh")
+          pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -NoColor -OutputDir out-ps
+          pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -Redact -NoColor -OutputDir out-ps-redact
+          python3 - <<'PY'
+          import glob, json
+          for pattern in ("out-ps/*.json", "out-ps-redact/*.json"):
+              files = glob.glob(pattern)
+              assert files, f"missing JSON for {pattern}"
+              d = json.load(open(files[0]))
+              assert d["tool"] == "droidwild"
+              assert len(d["sections"]) >= 8
+          red = json.load(open(glob.glob("out-ps-redact/*.json")[0]))
+          assert red["redacted"] is True
+          for f in glob.glob("out-ps-redact/*"):
+              text = open(f).read()
+              for leak in ("R58MFAKE12345", "a1b2c3d4e5f60718", "Pixel 7 Test Phone", "aa:bb:cc:11:22:33", "192.168.1.55"):
+                  assert leak not in text, f"redaction leak {leak} in {f}"
+          print("PowerShell mock reports OK")
+          PY
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: droidwild-mock-reports
+          path: |
+            out-zsh/
+            out-zsh-redact/
+            out-ps/
+            out-ps-redact/
