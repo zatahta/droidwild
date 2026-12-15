@@ -2,6 +2,19 @@
 
 All notable changes to droidwild are documented here.
 
+## [1.0.1] - 2026-12-15
+
+### Fixed after first live Samsung test (Android 16 / API 36)
+- Encryption detection: `ro.crypto.state` reports `unsupported` on some Samsung builds even when file/metadata-based encryption is active. droidwild now checks `ro.crypto.type`, `ro.crypto.volume.metadata.method` and `ro.crypto.volume.filenames_mode` and reports encrypted storage correctly instead of "unsupported".
+- Battery wear: reads `/sys/class/power_supply/battery/charge_full` and `charge_full_design` when accessible and reports design capacity, full charge capacity and computed wear (e.g. 3273 / 4000 mAh = 18.2% wear on the test device). Added >= 20% WARN / >= 35% ISSUE thresholds to Summary.
+- Wi-Fi status: `cmd wifi status` on Samsung returns one very long line; parsing is now concise and extracts SSID (redactable), standard, RSSI, link speed and frequency instead of dumping raw output. Verified `--redact` masks the SSID.
+- Default route: falls back to `ip route get 8.8.8.8` when Android hides the default route from `ip route` (shows gateway/interface with "(via route lookup)").
+- Storage disk stats: filters to meaningful free-space/lifetime-write lines instead of picking up latency/write-speed lines.
+- CPU max frequency: reads the maximum across all cores via sysfs instead of only CPU0 (e.g. 2.84 GHz vs 1.80 GHz on the test device).
+
+### Changed
+- Verified live on a connected Samsung device (Android 16, API 36, reported model SM-S918B): full `dw --deep` run, JSON/CSV/HTML validation and `--redact` leak checks passed.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

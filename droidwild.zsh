@@ -9,7 +9,7 @@
 
 emulate -L zsh
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 APP_NAME="droidwild"
 
 # ---------------------------------------------------------------------------
@@ -52,6 +52,7 @@ GETENFORCE=""
 DF_DATA=""
 IP_ADDR=""
 IP_ROUTE=""
+IP_ROUTE_GET=""
 WIFI_STATUS=""
 PM_FEATURES=""
 DEVICE_POLICY=""
@@ -65,6 +66,8 @@ GMS_VERSION=""
 VENDING_VERSION=""
 ROOT_CHECK=""
 KERNEL_VERSION=""
+BAT_FULL_RAW=""
+BAT_DESIGN_RAW=""
 
 # Summary values
 SUMMARY_ISSUES=0
@@ -453,7 +456,11 @@ collect_device_data() {
   MEMINFO="$(adb_shell cat /proc/meminfo)"
   CPUINFO="$(adb_shell cat /proc/cpuinfo)"
   CPU_PRESENT="$(adb_shell ls /sys/devices/system/cpu)"
-  CPU_FREQ="$(adb_shell cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq)"
+  CPU_FREQ="$(adb_sh 'for c in /sys/devices/system/cpu/cpu[0-9]*; do cat $c/cpufreq/cpuinfo_max_freq 2>/dev/null; done | sort -n | tail -1')"
+  if [[ "$(trim "$CPU_FREQ")" != <-> ]]; then
+    CPU_FREQ="$(adb_shell cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq)"
+  fi
+  CPU_FREQ="$(trim "$CPU_FREQ")"
   UPTIME_RAW="$(adb_shell cat /proc/uptime)"
   KERNEL_VERSION="$(adb_shell uname -r)"
   WM_SIZE="$(adb_shell wm size)"
@@ -463,6 +470,7 @@ collect_device_data() {
   DF_DATA="$(adb_shell df -k /data)"
   IP_ADDR="$(adb_shell ip addr)"
   IP_ROUTE="$(adb_shell ip route)"
+  IP_ROUTE_GET="$(adb_shell ip route get 8.8.8.8)"
   WIFI_STATUS="$(adb_shell cmd wifi status)"
   PM_FEATURES="$(adb_shell pm list features)"
   DEVICE_POLICY="$(adb_shell dumpsys device_policy)"
@@ -475,6 +483,8 @@ collect_device_data() {
   GMS_VERSION="$(adb_sh "dumpsys package com.google.android.gms | grep -m1 versionName")"
   VENDING_VERSION="$(adb_sh "dumpsys package com.android.vending | grep -m1 versionName")"
   ROOT_CHECK="$(adb_sh "command -v su 2>/dev/null; pm list packages | grep -Ei 'magisk|superuser|kernelsu|topjohnwu' 2>/dev/null")"
+  BAT_FULL_RAW="$(adb_shell cat /sys/class/power_supply/battery/charge_full)"
+  BAT_DESIGN_RAW="$(adb_shell cat /sys/class/power_supply/battery/charge_full_design)"
 
   # Register identifiers for --redact (applied retroactively before rendering)
   add_term "$(prop ro.serialno)"
@@ -484,6 +494,45 @@ collect_device_data() {
   add_term "$(prop ro.boot.hostname)"
   add_term "$(prop ro.boot.wifimacaddr)"
   add_term "$(prop ro.boot.btmacaddr)"
+}
+
+get_crypto_summary() {
+  local raw type meta fmode details=""
+  raw="$(prop ro.crypto.state)"
+  type="$(prop ro.crypto.type)"
+  meta="$(prop ro.crypto.volume.metadata.method)"
+  fmode="$(prop ro.crypto.volume.filenames_mode)"
+  [[ -n "$type" ]] && details+="${type}-based"
+  [[ -n "$meta" ]] && details+="${details:+, }metadata=${meta}"
+  [[ -n "$fmode" ]] && details+="${details:+, }filenames=${fmode}"
+  if [[ "$raw" == "unencrypted" ]]; then
+    print -r -- "unencrypted"
+  elif [[ "$raw" == "encrypted" ]]; then
+    print -r -- "encrypted${details:+ (${details})}"
+  elif [[ -n "$meta$fmode$type" ]]; then
+    print -r -- "encrypted${details:+ (${details})}${raw:+ [ro.crypto.state=${raw}]}"
+  elif [[ -n "$raw" ]]; then
+    print -r -- "${raw}${details:+ (${details})}"
+  else
+    print -r -- "Unknown"
+  fi
+}
+
+get_crypto_state_class() {
+  local raw type meta fmode
+  raw="$(prop ro.crypto.state)"
+  type="$(prop ro.crypto.type)"
+  meta="$(prop ro.crypto.volume.metadata.method)"
+  fmode="$(prop ro.crypto.volume.filenames_mode)"
+  if [[ "$raw" == "unencrypted" ]]; then
+    print -r -- "unencrypted"
+  elif [[ "$raw" == "encrypted" || -n "$meta$fmode$type" ]]; then
+    print -r -- "encrypted"
+  elif [[ -n "$raw" ]]; then
+    print -r -- "$raw"
+  else
+    print -r -- "unknown"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -670,12 +719,31 @@ collect_battery() {
   row "Temperature" "$temp_summary"
   row "Voltage" "$voltage_summary"
   row "Technology" "$technology"
+  local full_raw design_raw full_mah design_mah wear_display wear_num
+  full_raw="$(trim "$BAT_FULL_RAW")"
+  design_raw="$(trim "$BAT_DESIGN_RAW")"
+  full_mah=""
+  design_mah=""
+  wear_display="N/A (sysfs not readable on this device)"
+  wear_num=""
+  if [[ "$full_raw" == <-> && "$design_raw" == <-> && "$design_raw" -gt 0 ]]; then
+    full_mah="$(awk -v v="$full_raw" 'BEGIN { printf "%.0f", v / 1000 }')"
+    design_mah="$(awk -v v="$design_raw" 'BEGIN { printf "%.0f", v / 1000 }')"
+    wear_num="$(awk -v d="$design_raw" -v f="$full_raw" 'BEGIN { printf "%.1f", (d - f) / d * 100 }')"
+    wear_display="${wear_num}% (computed from charge_full vs charge_full_design)"
+  fi
+
   row "Charge Counter" "$counter_summary"
+  row "Design Capacity" "${design_mah:+${design_mah} mAh}"
+  row "Full Charge Capacity" "${full_mah:+${full_mah} mAh}"
+  row "Computed Wear" "$wear_display"
   row "Cycle Count" "${cycles:-N/A (not exposed by Android)}"
   row "Present" "$present"
 
   BAT_HEALTH="$bat_health"
   BAT_TEMP_C="$temp_c"
+  BAT_WEAR_NUM="$wear_num"
+  BAT_CYCLES="${cycles:-}"
 }
 
 # ---------------------------------------------------------------------------
@@ -703,15 +771,11 @@ collect_storage() {
   fi
 
   local ds
-  ds="$(printf '%s\n' "$DUMPSYS_DISKSTATS" | grep -iE 'lifetime|written|write|emmc|ufs|trim' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+/ /g' | head -4 | join_lines)"
+  ds="$(printf '%s\n' "$DUMPSYS_DISKSTATS" | grep -iE 'lifetime|Data-Free|Cache-Free|System-Free|Metadata-Free' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+/ /g' | head -4 | join_lines)"
   row "Disk Stats" "${ds:-N/A}"
 
-  local crypto_state crypto_type
-  crypto_state="$(prop ro.crypto.state)"
-  crypto_type="$(prop ro.crypto.type)"
-  ENCRYPTION_STATE="$crypto_state"
-
-  row "Encryption State" "${crypto_state:-Unknown}${crypto_type:+ (${crypto_type}-based)}"
+  ENCRYPTION_STATE="$(get_crypto_state_class)"
+  row "Encryption State" "$(get_crypto_summary)"
 }
 
 # ---------------------------------------------------------------------------
@@ -756,10 +820,7 @@ collect_security() {
   row "Build Type" "${build_type:-Unknown}"
   row "SELinux" "$selinux"
 
-  local crypto_state crypto_type
-  crypto_state="$(prop ro.crypto.state)"
-  crypto_type="$(prop ro.crypto.type)"
-  row "Encryption" "${crypto_state:-Unknown}${crypto_type:+ (${crypto_type}-based)}"
+  row "Encryption" "$(get_crypto_summary)"
 
   local patch patch_age_days="" patch_display patch_re
   patch_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
@@ -904,15 +965,34 @@ collect_hardware() {
 collect_network() {
   section "Network"
 
-  local wifi_summary wifi_mac ssid
+  local wifi_summary wifi_mac ssid wifi_fields wifi_std wifi_rssi wifi_link wifi_freq wifi_details wifi_part
   ssid="$(printf '%s\n' "$WIFI_STATUS" | sed -nE 's/.*connected to "([^"]+)".*/\1/p' | head -1)"
   if [[ -z "$ssid" ]]; then
     ssid="$(printf '%s\n' "$WIFI_STATUS" | sed -nE 's/.*SSID[:=][[:space:]]*"?([^",]+)"?.*/\1/p' | head -1)"
   fi
   [[ -n "$ssid" ]] && add_term "$ssid"
 
-  wifi_summary="$(printf '%s\n' "$WIFI_STATUS" | grep -iE 'wifi is|connected to|ssid|disabled|enabled' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+/ /g' | head -3 | join_lines)"
-  row "Wi-Fi Status" "${wifi_summary:-N/A (cmd wifi status unavailable)}"
+  wifi_fields="$(printf '%s' "$WIFI_STATUS" | tr ',' '\n')"
+  wifi_std="$(printf '%s\n' "$wifi_fields" | sed -nE 's/^[[:space:]]*(WifiInfo: )?Wi-Fi standard:[[:space:]]*//p' | head -1)"
+  wifi_rssi="$(printf '%s\n' "$wifi_fields" | sed -nE 's/^[[:space:]]*RSSI:[[:space:]]*(-?[0-9]+).*/\1/p' | head -1)"
+  wifi_link="$(printf '%s\n' "$wifi_fields" | sed -nE 's/^[[:space:]]*Link speed:[[:space:]]*([0-9]+Mbps).*/\1/p' | head -1)"
+  wifi_freq="$(printf '%s\n' "$wifi_fields" | sed -nE 's/^[[:space:]]*Frequency:[[:space:]]*([0-9]+MHz).*/\1/p' | head -1)"
+  if [[ -n "$ssid" ]]; then
+    wifi_summary="Connected to \"${ssid}\""
+    wifi_details=""
+    [[ -n "$wifi_std" ]] && wifi_details+="${wifi_details:+, }Wi-Fi standard ${wifi_std}"
+    [[ -n "$wifi_rssi" ]] && wifi_details+="${wifi_details:+, }RSSI ${wifi_rssi} dBm"
+    [[ -n "$wifi_link" ]] && wifi_details+="${wifi_details:+, }link ${wifi_link}"
+    [[ -n "$wifi_freq" ]] && wifi_details+="${wifi_details:+, }${wifi_freq}"
+    [[ -n "$wifi_details" ]] && wifi_summary+=" (${wifi_details})"
+  elif [[ "$WIFI_STATUS" == *"Wifi is disabled"* ]]; then
+    wifi_summary="Disabled"
+  elif [[ "$WIFI_STATUS" == *"Wifi is enabled"* ]]; then
+    wifi_summary="Enabled (not connected)"
+  else
+    wifi_summary="N/A (cmd wifi status unavailable)"
+  fi
+  row "Wi-Fi Status" "$wifi_summary"
 
   wifi_mac="$(printf '%s\n' "$IP_ADDR" | awk '
     /^[0-9]+: wlan0([:@]|$)/ { inw=1; next }
@@ -938,12 +1018,17 @@ collect_network() {
   ' | join_lines)"
   row "IPv4 Addresses" "${ipv4s:-N/A}"
 
-  local def_route gw dev
+  local def_route gw dev route_source
   def_route="$(printf '%s\n' "$IP_ROUTE" | awk '/^default / { print; exit }' | sed -E 's/[[:space:]]+/ /g')"
+  route_source=""
+  if [[ -z "$def_route" ]]; then
+    def_route="$(printf '%s\n' "$IP_ROUTE_GET" | awk '/ via / && / dev / { print; exit }' | sed -E 's/[[:space:]]+/ /g')"
+    [[ -n "$def_route" ]] && route_source=" (via route lookup)"
+  fi
   gw="$(printf '%s\n' "$def_route" | awk '{ for (i=1; i<=NF; i++) if ($i == "via") { print $(i+1); exit } }')"
   dev="$(printf '%s\n' "$def_route" | awk '{ for (i=1; i<=NF; i++) if ($i == "dev") { print $(i+1); exit } }')"
   if [[ -n "$gw" || -n "$dev" ]]; then
-    row "Default Route" "gateway ${gw:-N/A}, interface ${dev:-N/A}"
+    row "Default Route" "gateway ${gw:-N/A}, interface ${dev:-N/A}${route_source}"
   else
     row "Default Route" "None (no active default route)"
   fi
@@ -1038,6 +1123,15 @@ build_summary() {
   if [[ "${BAT_TEMP_C:-}" == <->* ]] && (( ${BAT_TEMP_C%%.*} > 45 )); then
     add_finding "WARN" "Battery temperature is high (${BAT_TEMP_C} C)"
   fi
+  if [[ "${BAT_WEAR_NUM:-}" == <->* ]]; then
+    local wear_i
+    wear_i="${BAT_WEAR_NUM%%.*}"
+    if (( wear_i >= 35 )); then
+      add_finding "ISSUE" "Battery wear is ${BAT_WEAR_NUM}% (>= 35%)"
+    elif (( wear_i >= 20 )); then
+      add_finding "WARN" "Battery wear is ${BAT_WEAR_NUM}% (>= 20%)"
+    fi
+  fi
 
   if [[ "${FREE_PCT:-}" == <-> ]]; then
     if (( FREE_PCT < 5 )); then
@@ -1115,7 +1209,9 @@ build_summary() {
     done
   fi
   row "Device" "${MANUFACTURER:-Unknown} ${MODEL:-}${ANDROID_VERSION:+ (Android ${ANDROID_VERSION}, API ${API_LEVEL:-?})}"
-  row "Battery" "Health: ${BAT_HEALTH:-N/A}, Temp: ${BAT_TEMP_C:-N/A} C"
+  local wear_disp="N/A"
+  [[ -n "${BAT_WEAR_NUM:-}" ]] && wear_disp="${BAT_WEAR_NUM}%"
+  row "Battery" "Health: ${BAT_HEALTH:-N/A}, Wear: ${wear_disp}, Cycles: ${BAT_CYCLES:-N/A}, Temp: ${BAT_TEMP_C:-N/A} C"
   row "Storage" "${FREE_PCT:-N/A}% free"
   row "Security" "Bootloader: ${BOOTLOADER_STATE:-Unknown}, SELinux: ${SELINUX_STATE:-Unknown}, Patch: ${SECURITY_PATCH:-Unknown}, Screen lock: ${SCREEN_LOCK_STATE:-unknown}"
   note "This is a read-only health and configuration snapshot pulled over ADB, not a hardware stress test or a guarantee."

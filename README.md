@@ -6,8 +6,8 @@ Connect an Android phone with USB debugging enabled, run `dw` (or `./droidwild.z
 
 ## Built for new, used and refurbished Android phones
 
-- **Battery honesty** — charge level, status, health (Good/Overheat/Dead/...), temperature, voltage, technology, charge counter, cycle count if the build exposes it.
-- **Storage truth** — `/data` total/used/available/free percentage, disk stats (lifetime writes where available), encryption state.
+- **Battery honesty** — charge level, status, health (Good/Overheat/Dead/...), temperature, voltage, technology, charge counter, design vs full charge capacity and computed wear when `/sys/class/power_supply/battery/charge_full*` is readable, cycle count if the build exposes it.
+- **Storage truth** — `/data` total/used/available/free percentage, disk stats, encryption state (including Samsung builds where `ro.crypto.state=unsupported` but metadata/FBE encryption is active).
 - **Ownership & security checks that matter on used phones** — bootloader locked/unlocked, Verified Boot state (green/yellow/orange/red), build tags (`release-keys` vs `test-keys`), build type (`user` vs `userdebug`/`eng`), SELinux (Enforcing/Permissive), encryption, root indicators (su/Magisk/KernelSU), screen lock state, device admin apps, developer options, USB debugging, Google Play Services / Play Store versions, security patch age in days.
 - **True hardware inventory** — manufacturer, model, codename, Android version/API, build ID, chipset (SoC manufacturer/model), CPU core count, max CPU frequency, RAM total/available, uptime, ABI, kernel, baseband, serial (redactable), Android ID, device name.
 - **Display & hardware capabilities** — resolution, density, reported refresh rates, camera/front camera/flash, NFC, Bluetooth LE, Wi-Fi, cellular radio, GPS, fingerprint sensor, USB host (from `pm list features`).
@@ -125,7 +125,8 @@ Typical first-time setup on the phone: enable Developer options (tap Build numbe
 ## Testing status
 
 - Verified offline with the mock ADB fixture on macOS (zsh and PowerShell 7.7.1): full, deep, redacted runs, ASCII checks, JSON/CSV/HTML validation and zero redaction leaks.
-- **Live physical-device validation is pending** — no Android phone was connected during the build. Connect a device with USB debugging authorized and run `dw --deep` to validate against your specific OEM/Android build.
+- **Verified live on a connected Samsung device** (Android 16, API 36, reported model SM-S918B, 8-core SM8250, 4000 mAh design battery): full `dw --deep` run completed, reports exported (`.log/.json/.html/.csv`), and `--redact` leak checks passed (serial, Android ID, device name, SSID, Wi-Fi/Bluetooth MACs, IPs masked).
+- OEM ROMs vary; fields that an OEM build does not expose to shell users show `N/A` rather than guessed values.
 
 ## Credits
 

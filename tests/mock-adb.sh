@@ -115,6 +115,15 @@ EOF
   "cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
     echo "2850000"
     ;;
+  "for c in /sys/devices/system/cpu"*)
+    echo "2850000"
+    ;;
+  "cat /sys/class/power_supply/battery/charge_full")
+    echo "4200000"
+    ;;
+  "cat /sys/class/power_supply/battery/charge_full_design")
+    echo "5000000"
+    ;;
   "cat /proc/uptime")
     echo "342145.67 123456.78"
     ;;
@@ -155,6 +164,9 @@ EOF
     ;;
   "ip route")
     echo "default via 192.168.1.1 dev wlan0 proto dhcp src 192.168.1.55 metric 1234"
+    ;;
+  "ip route get 8.8.8.8")
+    echo "8.8.8.8 via 192.168.1.1 dev wlan0 table 1009 src 192.168.1.55 uid 2000"
     ;;
   "cmd wifi status")
     cat <<'EOF'

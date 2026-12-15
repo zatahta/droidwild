@@ -23,7 +23,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '1.0.0'
+$script:AppVersion = '1.0.1'
 $script:AppName = 'droidwild'
 $script:ColorOn = $false
 $script:Adb = ''
@@ -62,6 +62,7 @@ $script:Getenforce = ''
 $script:DfData = ''
 $script:IpAddr = ''
 $script:IpRoute = ''
+$script:IpRouteGet = ''
 $script:WifiStatus = ''
 $script:PmFeatures = ''
 $script:DevicePolicy = ''
@@ -75,6 +76,8 @@ $script:GmsVersion = ''
 $script:VendingVersion = ''
 $script:RootCheck = ''
 $script:KernelVersion = ''
+$script:BatFullRaw = ''
+$script:BatDesignRaw = ''
 
 # Summary
 $script:SummaryIssues = 0
@@ -482,7 +485,11 @@ function Collect-DeviceData {
     $script:Meminfo = Invoke-AdbShell @('cat', '/proc/meminfo')
     $script:Cpuinfo = Invoke-AdbShell @('cat', '/proc/cpuinfo')
     $script:CpuPresent = Invoke-AdbShell @('ls', '/sys/devices/system/cpu')
-    $script:CpuFreq = Invoke-AdbShell @('cat', '/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq')
+    $script:CpuFreq = Invoke-AdbSh 'for c in /sys/devices/system/cpu/cpu[0-9]*; do cat $c/cpufreq/cpuinfo_max_freq 2>/dev/null; done | sort -n | tail -1'
+    if ((Get-Trim $script:CpuFreq) -notmatch '^\d+$') {
+        $script:CpuFreq = Invoke-AdbShell @('cat', '/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq')
+    }
+    $script:CpuFreq = Get-Trim $script:CpuFreq
     $script:UptimeRaw = Invoke-AdbShell @('cat', '/proc/uptime')
     $script:KernelVersion = Invoke-AdbShell @('uname', '-r')
     $script:WmSize = Invoke-AdbShell @('wm', 'size')
@@ -492,6 +499,7 @@ function Collect-DeviceData {
     $script:DfData = Invoke-AdbShell @('df', '-k', '/data')
     $script:IpAddr = Invoke-AdbShell @('ip', 'addr')
     $script:IpRoute = Invoke-AdbShell @('ip', 'route')
+    $script:IpRouteGet = Invoke-AdbShell @('ip', 'route', 'get', '8.8.8.8')
     $script:WifiStatus = Invoke-AdbShell @('cmd', 'wifi', 'status')
     $script:PmFeatures = Invoke-AdbShell @('pm', 'list', 'features')
     $script:DevicePolicy = Invoke-AdbShell @('dumpsys', 'device_policy')
@@ -504,6 +512,8 @@ function Collect-DeviceData {
     $script:GmsVersion = Invoke-AdbSh 'dumpsys package com.google.android.gms | grep -m1 versionName'
     $script:VendingVersion = Invoke-AdbSh 'dumpsys package com.android.vending | grep -m1 versionName'
     $script:RootCheck = Invoke-AdbSh "command -v su 2>/dev/null; pm list packages | grep -Ei 'magisk|superuser|kernelsu|topjohnwu' 2>/dev/null"
+    $script:BatFullRaw = Invoke-AdbShell @('cat', '/sys/class/power_supply/battery/charge_full')
+    $script:BatDesignRaw = Invoke-AdbShell @('cat', '/sys/class/power_supply/battery/charge_full_design')
 
     Add-Term (Get-Prop 'ro.serialno')
     Add-Term (Get-Prop 'ro.boot.serialno')
@@ -512,6 +522,39 @@ function Collect-DeviceData {
     Add-Term (Get-Prop 'ro.boot.hostname')
     Add-Term (Get-Prop 'ro.boot.wifimacaddr')
     Add-Term (Get-Prop 'ro.boot.btmacaddr')
+}
+
+function Get-CryptoSummary {
+    $raw = Get-Prop 'ro.crypto.state'
+    $type = Get-Prop 'ro.crypto.type'
+    $meta = Get-Prop 'ro.crypto.volume.metadata.method'
+    $fmode = Get-Prop 'ro.crypto.volume.filenames_mode'
+    $details = @()
+    if ($type) { $details += "$type-based" }
+    if ($meta) { $details += "metadata=$meta" }
+    if ($fmode) { $details += "filenames=$fmode" }
+    $detailText = ''
+    if ($details.Count -gt 0) { $detailText = " ($($details -join ', '))" }
+    if ($raw -eq 'unencrypted') { return 'unencrypted' }
+    if ($raw -eq 'encrypted') { return "encrypted$detailText" }
+    if ($meta -or $fmode -or $type) {
+        $rawSuffix = ''
+        if ($raw) { $rawSuffix = " [ro.crypto.state=$raw]" }
+        return "encrypted$detailText$rawSuffix"
+    }
+    if ($raw) { return "$raw$detailText" }
+    return 'Unknown'
+}
+
+function Get-CryptoStateClass {
+    $raw = Get-Prop 'ro.crypto.state'
+    $type = Get-Prop 'ro.crypto.type'
+    $meta = Get-Prop 'ro.crypto.volume.metadata.method'
+    $fmode = Get-Prop 'ro.crypto.volume.filenames_mode'
+    if ($raw -eq 'unencrypted') { return 'unencrypted' }
+    if ($raw -eq 'encrypted' -or $meta -or $fmode -or $type) { return 'encrypted' }
+    if ($raw) { return $raw }
+    return 'unknown'
 }
 
 # ---------------------------------------------------------------------------
@@ -710,12 +753,30 @@ function Collect-Battery {
     Add-Row 'Temperature' $tempSummary
     Add-Row 'Voltage' $voltageSummary
     Add-Row 'Technology' $technology
+    $fullRaw = Get-Trim $script:BatFullRaw
+    $designRaw = Get-Trim $script:BatDesignRaw
+    $fullMah = ''
+    $designMah = ''
+    $wearDisplay = 'N/A (sysfs not readable on this device)'
+    $wearNum = ''
+    if ($fullRaw -match '^\d+$' -and $designRaw -match '^\d+$' -and [double]$designRaw -gt 0) {
+        $fullMah = Format-Num ([double]$fullRaw / 1000.0) '0'
+        $designMah = Format-Num ([double]$designRaw / 1000.0) '0'
+        $wearNum = Format-Num (([double]$designRaw - [double]$fullRaw) / [double]$designRaw * 100.0) '0.0'
+        $wearDisplay = "$wearNum% (computed from charge_full vs charge_full_design)"
+    }
+
     Add-Row 'Charge Counter' $counterSummary
+    Add-Row 'Design Capacity' $(if ($designMah) { "$designMah mAh" } else { 'N/A' })
+    Add-Row 'Full Charge Capacity' $(if ($fullMah) { "$fullMah mAh" } else { 'N/A' })
+    Add-Row 'Computed Wear' $wearDisplay
     if ($cycles) { Add-Row 'Cycle Count' $cycles } else { Add-Row 'Cycle Count' 'N/A (not exposed by Android)' }
     Add-Row 'Present' $present
 
     $script:BatHealth = $batHealth
     $script:BatTempC = $tempC
+    $script:BatWearNum = $wearNum
+    $script:BatCycles = $cycles
 }
 
 # ---------------------------------------------------------------------------
@@ -759,19 +820,15 @@ function Collect-Storage {
 
     $dsLines = @()
     foreach ($l in (Get-Lines $script:DumpsysDiskstats)) {
-        if ($l -match '(?i)lifetime|written|write|emmc|ufs|trim') {
+        if ($l -match '(?i)lifetime|Data-Free|Cache-Free|System-Free|Metadata-Free') {
             $dsLines += ($l.Trim() -replace '\s+', ' ')
         }
     }
     if ($dsLines.Count -gt 4) { $dsLines = $dsLines[0..3] }
     Add-Row 'Disk Stats' (Join-Lines $dsLines)
 
-    $cryptoState = Get-Prop 'ro.crypto.state'
-    $cryptoType = Get-Prop 'ro.crypto.type'
-    $script:EncryptionState = $cryptoState
-    $encText = if ($cryptoState) { $cryptoState } else { 'Unknown' }
-    if ($cryptoType) { $encText = "$encText ($cryptoType-based)" }
-    Add-Row 'Encryption State' $encText
+    $script:EncryptionState = Get-CryptoStateClass
+    Add-Row 'Encryption State' (Get-CryptoSummary)
 }
 
 # ---------------------------------------------------------------------------
@@ -817,11 +874,7 @@ function Collect-Security {
     Add-Row 'Build Type' $(if ($buildType) { $buildType } else { 'Unknown' })
     Add-Row 'SELinux' $selinux
 
-    $cryptoState = Get-Prop 'ro.crypto.state'
-    $cryptoType = Get-Prop 'ro.crypto.type'
-    $encText = if ($cryptoState) { $cryptoState } else { 'Unknown' }
-    if ($cryptoType) { $encText = "$encText ($cryptoType-based)" }
-    Add-Row 'Encryption' $encText
+    Add-Row 'Encryption' (Get-CryptoSummary)
 
     $patch = Get-Prop 'ro.build.version.security_patch'
     $patchAgeDays = ''
@@ -985,17 +1038,33 @@ function Collect-Network {
 
     $ssid = ''
     if ($script:WifiStatus -match 'connected to "([^"]+)"') { $ssid = $Matches[1] }
-    if (-not $ssid -and $script:WifiStatus -match 'SSID[:=]\s*"?([^",]+)"?') { $ssid = $Matches[1].Trim() }
+    elseif ($script:WifiStatus -match 'SSID[:=]\s*"?([^",]+)"?') { $ssid = $Matches[1].Trim() }
     if ($ssid) { Add-Term $ssid }
 
-    $wifiLines = @()
-    foreach ($l in (Get-Lines $script:WifiStatus)) {
-        $t = ($l.Trim() -replace '\s+', ' ')
-        if ($t -match '(?i)wifi is|connected to|ssid|disabled|enabled') { $wifiLines += $t }
-        if ($wifiLines.Count -ge 3) { break }
+    $wifiStd = ''
+    $wifiRssi = ''
+    $wifiLink = ''
+    $wifiFreq = ''
+    foreach ($f in ($script:WifiStatus -split ',')) {
+        $ft = $f.Trim()
+        if ($ft -match '^(?:WifiInfo:\s*)?Wi-Fi standard:\s*(.+)$' -and -not $wifiStd) { $wifiStd = $Matches[1].Trim() }
+        elseif ($ft -match '^RSSI:\s*(-?\d+)' -and -not $wifiRssi) { $wifiRssi = $Matches[1] }
+        elseif ($ft -match '^Link speed:\s*(\d+Mbps)' -and -not $wifiLink) { $wifiLink = $Matches[1] }
+        elseif ($ft -match '^Frequency:\s*(\d+MHz)' -and -not $wifiFreq) { $wifiFreq = $Matches[1] }
     }
-    $wifiText = Join-Lines $wifiLines
-    if (-not $wifiText) { $wifiText = 'N/A (cmd wifi status unavailable)' }
+    $wifiText = ''
+    if ($ssid) {
+        $wifiText = "Connected to `"$ssid`""
+        $wparts = @()
+        if ($wifiStd) { $wparts += "Wi-Fi standard $wifiStd" }
+        if ($wifiRssi) { $wparts += "RSSI $wifiRssi dBm" }
+        if ($wifiLink) { $wparts += "link $wifiLink" }
+        if ($wifiFreq) { $wparts += $wifiFreq }
+        if ($wparts.Count -gt 0) { $wifiText += " ($($wparts -join ', '))" }
+    }
+    elseif ($script:WifiStatus -match 'Wifi is disabled') { $wifiText = 'Disabled' }
+    elseif ($script:WifiStatus -match 'Wifi is enabled') { $wifiText = 'Enabled (not connected)' }
+    else { $wifiText = 'N/A (cmd wifi status unavailable)' }
     Add-Row 'Wi-Fi Status' $wifiText
 
     $wifiMac = ''
@@ -1026,6 +1095,13 @@ function Collect-Network {
         $t = ($l.Trim() -replace '\s+', ' ')
         if ($t -match '^default\s') { $defaultRoute = $t; break }
     }
+    $routeSource = ''
+    if (-not $defaultRoute) {
+        foreach ($l in (Get-Lines $script:IpRouteGet)) {
+            $t = ($l.Trim() -replace '\s+', ' ')
+            if ($t -match ' via ' -and $t -match ' dev ') { $defaultRoute = $t; $routeSource = ' (via route lookup)'; break }
+        }
+    }
     $gw = ''
     $dev = ''
     if ($defaultRoute) {
@@ -1038,7 +1114,7 @@ function Collect-Network {
     if ($gw -or $dev) {
         $gwText = if ($gw) { $gw } else { 'N/A' }
         $devText = if ($dev) { $dev } else { 'N/A' }
-        Add-Row 'Default Route' "gateway $gwText, interface $devText"
+        Add-Row 'Default Route' "gateway $gwText, interface $devText$routeSource"
     }
     else {
         Add-Row 'Default Route' 'None (no active default route)'
@@ -1148,6 +1224,15 @@ function Build-Summary {
     if ($script:BatTempC -ne '' -and [double]$script:BatTempC -gt 45) {
         Add-Finding 'WARN' "Battery temperature is high ($($script:BatTempC) C)"
     }
+    if ($script:BatWearNum -ne '' -and $script:BatWearNum -match '^\d+(\.\d+)?$') {
+        $wearVal = [double]$script:BatWearNum
+        if ($wearVal -ge 35) {
+            Add-Finding 'ISSUE' "Battery wear is $($script:BatWearNum)% (>= 35%)"
+        }
+        elseif ($wearVal -ge 20) {
+            Add-Finding 'WARN' "Battery wear is $($script:BatWearNum)% (>= 20%)"
+        }
+    }
 
     if ($script:FreePct -match '^\d+$') {
         $fp = [int]$script:FreePct
@@ -1217,7 +1302,9 @@ function Build-Summary {
     }
     Add-Row 'Device' "$mfr $mdl$andText"
     $batT = if ($script:BatTempC -ne '') { $script:BatTempC } else { 'N/A' }
-    Add-Row 'Battery' "Health: $(if ($script:BatHealth) { $script:BatHealth } else { 'N/A' }), Temp: $batT C"
+    $wearDisp = if ($script:BatWearNum -ne '') { "$($script:BatWearNum)%" } else { 'N/A' }
+    $cyclesDisp = if ($script:BatCycles) { $script:BatCycles } else { 'N/A' }
+    Add-Row 'Battery' "Health: $(if ($script:BatHealth) { $script:BatHealth } else { 'N/A' }), Wear: $wearDisp, Cycles: $cyclesDisp, Temp: $batT C"
     Add-Row 'Storage' "$(if ($script:FreePct -ne '') { $script:FreePct } else { 'N/A' })% free"
     $bl = if ($script:BootloaderState) { $script:BootloaderState } else { 'Unknown' }
     $se = if ($script:SelinuxState) { $script:SelinuxState } else { 'Unknown' }
