@@ -94,6 +94,13 @@ trim() {
   print -r -- "$s"
 }
 
+sanitize_device_tag() {
+  local s="$1"
+  s="$(printf '%s' "$s" | LC_ALL=C tr -d $'\047\042' | LC_ALL=C sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+//; s/-+$//; s/-+/-/g')"
+  [[ -n "$s" ]] || s="device"
+  print -r -- "$s"
+}
+
 add_term() {
   local t="$1"
   t="$(trim "$t")"
@@ -1493,7 +1500,18 @@ write_outputs() {
     die "could not create output directory: $OUTDIR"
   fi
 
-  local base="${OUTDIR%/}/${APP_NAME}-${STAMP}"
+  local device_tag="REDACTED"
+  if (( ! REDACT )); then
+    local raw_name="${SETTINGS_DEVICE_NAME:-}"
+    if [[ -z "$raw_name" || "$raw_name" == "null" ]]; then
+      raw_name="$(prop ro.product.model)"
+    fi
+    if [[ -z "$raw_name" || "$raw_name" == "null" ]]; then
+      raw_name="device"
+    fi
+    device_tag="$(sanitize_device_tag "$raw_name")"
+  fi
+  local base="${OUTDIR%/}/${device_tag}_${STAMP}"
   local log_file="${base}.log"
   local json_file="${base}.json"
   local csv_file="${base}.csv"

@@ -2,6 +2,11 @@
 
 All notable changes to droidwild are documented here.
 
+## [Unreleased]
+
+### Changed
+- Report files from `-OutputDir` / `--output` are now named `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` (Android Device Name setting, sanitized for filenames; falls back to model) instead of `droidwild-YYYYMMDD-HHMMSS.*`. Under `-Redact` / `--redact` the device tag is `REDACTED`.
+
 ## [1.0.1] - 2026-12-15
 
 ### Fixed after first live Samsung test (Android 16 / API 36)

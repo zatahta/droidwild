@@ -61,7 +61,7 @@ Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep
 |---|---|
 | `--deep` | Adds apps, disabled packages, system package count, default launcher, accessibility services and sensors. |
 | `--redact` | Masks serial, Android ID, device name, hostname, Wi-Fi/Bluetooth MACs, IPv4 addresses, SSID and UUIDs. |
-| `-o DIR`, `--output DIR` | Writes `droidwild-YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR`. |
+| `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-S20_20261215-200147.log`; uses the phone's Device Name setting, sanitized for filenames; `REDACTED` when `--redact` is set). |
 | `-s ID`, `--serial ID` | Use a specific device serial instead of the first connected authorized device. |
 | `--no-color` / `--color` | Disable or force ANSI colors (also honors `NO_COLOR`). |
 | `-h`, `--help` | Show help. |

@@ -105,6 +105,17 @@ function Format-Num {
     return $Value.ToString($Fmt, [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
+function ConvertTo-FileTag {
+    param([string]$Name)
+    $s = if ($null -eq $Name) { '' } else { [string]$Name }
+    $s = [regex]::Replace($s, "['\u2018\u2019`"]", '')
+    $s = [regex]::Replace($s, '[^A-Za-z0-9._-]+', '-')
+    $s = $s.Trim('-')
+    $s = [regex]::Replace($s, '-+', '-')
+    if (-not $s) { $s = 'device' }
+    return $s
+}
+
 function Add-Term {
     param([string]$Term)
     $t = Get-Trim $Term
@@ -1591,7 +1602,14 @@ function Write-Outputs {
         Fail "could not create output directory: $OutputDir"
     }
 
-    $base = Join-Path $resolved "$($script:AppName)-$($script:Stamp)"
+    $deviceTag = 'REDACTED'
+    if (-not $Redact) {
+        $rawName = $script:SettingsDeviceName
+        if (-not $rawName -or $rawName -eq 'null') { $rawName = $script:Model }
+        if (-not $rawName -or $rawName -eq 'null') { $rawName = 'device' }
+        $deviceTag = ConvertTo-FileTag $rawName
+    }
+    $base = Join-Path $resolved "${deviceTag}_$($script:Stamp)"
     $logFile = "$base.log"
     $jsonFile = "$base.json"
     $csvFile = "$base.csv"
