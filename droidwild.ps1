@@ -11,7 +11,7 @@ param(
     [switch]$Deep,
     [switch]$Redact,
     [switch]$StorageTest,
-    [string]$StorageSize = '2G',
+    [string]$StorageSize = '',
     [switch]$RamTest,
     [switch]$StressTest,
     [ValidateRange(5, 600)]
@@ -106,6 +106,18 @@ $script:BenchOverallScore = ''
 $script:BenchStorageMetric = ''
 $script:BenchRamMetric = ''
 $script:BenchCpuMetric = ''
+$script:StorageType = ''
+$script:StorageNode = ''
+$script:StorageModel = ''
+$script:StorageSerial = ''
+$script:StorageNand = ''
+$script:StorageController = ''
+$script:StorageVendor = ''
+$script:StorageFirmware = ''
+$script:StorageSizeRule = ''
+$script:StorageSizeProbe = ''
+$script:ResolvedSizeMB = 0
+$script:StorageSizeAuto = $true
 
 # Benchmark score scale (shared across gowild / macwild / droidwild)
 $script:StorageScoreFloor = 50
@@ -269,8 +281,10 @@ Options:
   -Redact              Mask serial numbers, Android ID, device name, Wi-Fi/
                        Bluetooth MAC addresses, IPv4 addresses and SSID.
   -OutputDir DIR       Write reports to DIR: .log, .json, .html and .csv.
-  -StorageTest         Run ONLY a 2 GiB temp-file storage speed test.
-  -StorageSize SIZE    Storage test size: 2G (default), 2048M or 2048.
+  -StorageTest         Run ONLY an auto-sized temp-file storage speed test.
+  -StorageSize SIZE    Storage test size override (e.g. 2G, 2048M or 2048).
+                       Default: auto by type (HDD 256M, eMMC 1G, UFS 3G,
+                       NVMe 5G; other types probe speed and scale).
   -RamTest             Run ONLY the RAM check (capacity/pressure/bandwidth).
   -StressTest          Run ONLY the CPU stress test (all cores) with score.
   -StressSeconds N     Stress-test duration in seconds (5-600, default 30).
@@ -561,6 +575,7 @@ function Collect-DeviceData {
     $script:RootCheck = Invoke-AdbSh "command -v su 2>/dev/null; pm list packages | grep -Ei 'magisk|superuser|kernelsu|topjohnwu' 2>/dev/null"
     $script:BatFullRaw = Invoke-AdbShell @('cat', '/sys/class/power_supply/battery/charge_full')
     $script:BatDesignRaw = Invoke-AdbShell @('cat', '/sys/class/power_supply/battery/charge_full_design')
+    Collect-AndroidStorageDetails
 
     Add-Term (Get-Prop 'ro.serialno')
     Add-Term (Get-Prop 'ro.boot.serialno')
@@ -569,6 +584,100 @@ function Collect-DeviceData {
     Add-Term (Get-Prop 'ro.boot.hostname')
     Add-Term (Get-Prop 'ro.boot.wifimacaddr')
     Add-Term (Get-Prop 'ro.boot.btmacaddr')
+    Add-Term $script:StorageSerial
+}
+
+function Collect-AndroidStorageDetails {
+    $scriptText = @'
+boot=$(getprop ro.boot.bootdevice 2>/dev/null)
+rd() { if [ -r "$1" ]; then cat "$1" 2>/dev/null | tr -d "\r\n"; fi; }
+blks=""
+for d in /sys/block/*; do
+  n=${d##*/}
+  case "$n" in loop*|ram*|zram*|dm-*|md*|sr*) continue;; esac
+  blks="$blks $n"
+done
+pick=""
+for pref in nvme sd mmcblk; do
+  for n in $blks; do
+    case "$n" in
+      ${pref}*) if [ -z "$pick" ]; then pick=$n; fi;;
+    esac
+  done
+done
+if [ -z "$pick" ]; then pick=$(echo $blks | awk '{print $1}'); fi
+base="/sys/block/$pick"
+rot=$(rd "$base/queue/rotational")
+vendor=$(rd "$base/device/vendor")
+model=$(rd "$base/device/model")
+name=$(rd "$base/device/name")
+serial=$(rd "$base/device/serial")
+manfid=$(rd "$base/device/manfid")
+devtype=$(rd "$base/device/type")
+fw=$(rd "$base/device/firmware_rev")
+procnames=""
+for h in /sys/class/scsi_host/host*; do
+  p=$(rd "$h/proc_name"); if [ -n "$p" ]; then procnames="$procnames $p"; fi
+done
+ufs_present=0
+if [ -d /sys/class/ufs ]; then ufs_present=1; fi
+case "$boot" in *ufs*) ufs_present=1;; esac
+case "$procnames" in *ufshcd*|*ufs*) ufs_present=1;; esac
+nvme_cls=""
+for x in /sys/class/nvme/nvme*; do if [ -d "$x" ]; then nvme_cls="$x"; break; fi; done
+stype="other"
+case "$pick" in
+  nvme*) stype="nvme";;
+  mmcblk*)
+    if [ "$devtype" = "SD" ]; then stype="other"; else stype="emmc"; fi;;
+  sd*)
+    if [ "$ufs_present" = "1" ]; then stype="ufs"
+    elif [ "$rot" = "1" ]; then stype="hdd"
+    else stype="other"; fi;;
+esac
+case "$boot" in *ufshc*|*ufs*) if [ "$stype" = "other" ] || [ -z "$pick" ]; then stype="ufs"; fi;; esac
+if [ -z "$model" ]; then
+  if [ "$stype" = "emmc" ] || [ "$stype" = "ufs" ]; then model="$name"; fi
+fi
+nand=""
+case "$manfid" in
+  0x15|15) nand="Samsung";;
+  0x90|90) nand="SK Hynix";;
+  0x2c|2c) nand="Micron";;
+  0x45|45) nand="SanDisk/Western Digital";;
+  0x11|11|0x98|98) nand="Toshiba/Kioxia";;
+  0x70|70) nand="Kingston";;
+  "") ;;
+  *) nand="JEDEC $manfid";;
+esac
+if [ -z "$nand" ] && [ -n "$vendor" ]; then nand="$vendor"; fi
+ctrl=""
+case "$pick" in
+  nvme*) ctrl=$(rd "$nvme_cls/model"); if [ -z "$ctrl" ]; then ctrl="NVMe controller"; fi;;
+  mmcblk*) ctrl="MMC/eMMC host controller";;
+  sd*) ctrl=$(echo $procnames | awk '{print $1}'); if [ -z "$ctrl" ]; then if [ "$stype" = "ufs" ]; then ctrl="UFS host controller"; else ctrl="SCSI/SATA controller"; fi; fi;;
+  *) ctrl=$(echo $procnames | awk '{print $1}');;
+esac
+if [ -n "$boot" ]; then ctrl="$ctrl ($boot)"; fi
+echo "storage_type=$stype"
+echo "storage_node=$pick"
+echo "storage_model=$model"
+echo "storage_serial=$serial"
+echo "storage_nand=$nand"
+echo "storage_controller=$ctrl"
+echo "storage_vendor=$vendor"
+echo "storage_firmware=$fw"
+'@
+    $out = Invoke-AdbSh $scriptText
+    $script:StorageType = Get-Kv $out 'storage_type'
+    if (-not $script:StorageType) { $script:StorageType = 'other' }
+    $script:StorageNode = Get-Kv $out 'storage_node'
+    $script:StorageModel = Get-Kv $out 'storage_model'
+    $script:StorageSerial = Get-Kv $out 'storage_serial'
+    $script:StorageNand = Get-Kv $out 'storage_nand'
+    $script:StorageController = Get-Kv $out 'storage_controller'
+    $script:StorageVendor = Get-Kv $out 'storage_vendor'
+    $script:StorageFirmware = Get-Kv $out 'storage_firmware'
 }
 
 function Get-CryptoSummary {
@@ -873,6 +982,15 @@ function Collect-Storage {
     }
     if ($dsLines.Count -gt 4) { $dsLines = $dsLines[0..3] }
     Add-Row 'Disk Stats' (Join-Lines $dsLines)
+
+    Add-Row 'Drive Type' (Get-StorageTypeLabel)
+    Add-Row 'Drive Node' $(if ($script:StorageNode) { $script:StorageNode } else { 'N/A' })
+    Add-Row 'Drive Model' $(if ($script:StorageModel) { $script:StorageModel } else { 'N/A' })
+    Add-Row 'Drive Serial' $(if ($script:StorageSerial) { $script:StorageSerial } else { 'N/A' })
+    Add-Row 'NAND Maker' $(if ($script:StorageNand) { $script:StorageNand } else { 'N/A (not exposed)' })
+    Add-Row 'Drive Controller' $(if ($script:StorageController) { $script:StorageController } else { 'N/A' })
+    if ($script:StorageVendor) { Add-Row 'Drive Vendor' $script:StorageVendor }
+    Add-Row 'Drive Firmware' $(if ($script:StorageFirmware) { $script:StorageFirmware } else { 'N/A' })
 
     $script:EncryptionState = Get-CryptoStateClass
     Add-Row 'Encryption State' (Get-CryptoSummary)
@@ -1463,10 +1581,84 @@ function Invoke-AndroidHashBench {
     return "$metric|$(Format-Num $sec '0.000')|$Algo"
 }
 
+function Get-StorageTypeLabel {
+    switch ($script:StorageType) {
+        'hdd' { return 'HDD (hard disk drive)' }
+        'emmc' { return 'eMMC (embedded flash)' }
+        'ufs' { return 'UFS (Universal Flash Storage)' }
+        'nvme' { return 'NVMe SSD' }
+        default { return "Other/unknown ($(if ($script:StorageType) { $script:StorageType } else { 'unknown' }))" }
+    }
+}
+
+function Get-StorageTypeDefaultMB {
+    switch ($script:StorageType) {
+        'hdd' { return 256 }
+        'emmc' { return 1024 }
+        'ufs' { return 3072 }
+        'nvme' { return 5120 }
+        default { return 0 }
+    }
+}
+
+function Invoke-AndroidOtherStorageProbe {
+    $probe = "/data/local/tmp/droidwild-size-probe-$PID.bin"
+    $script:BenchAdbFile = $probe
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        Invoke-AdbSh "dd if=/dev/zero of=$probe bs=1048576 count=64 2>/dev/null" -TimeoutSec 180 | Out-Null
+        Invoke-AdbSh 'sync' -TimeoutSec 60 | Out-Null
+    }
+    catch { }
+    $sw.Stop()
+    try { Invoke-AdbSh "rm -f $probe" -TimeoutSec 30 | Out-Null } catch { }
+    $script:BenchAdbFile = ''
+    $sec = [Math]::Max($sw.Elapsed.TotalSeconds, 0.001)
+    $mbs = [Math]::Round((64.0 * 1048576.0 / 1000000.0) / $sec)
+    return "$mbs|$(Format-Num $sec '0.000')"
+}
+
+function Resolve-StorageTestSize {
+    if (-not $script:StorageSizeAuto) {
+        $script:ResolvedSizeMB = [int]$script:StorageTestMB
+        $script:StorageSizeRule = "manual override (-StorageSize $($script:ResolvedSizeMB) MiB)"
+        $script:StorageSizeProbe = ''
+        return
+    }
+    $type = $script:StorageType
+    if (-not $type) { $type = 'other' }
+    $defaultMb = Get-StorageTypeDefaultMB
+    if ($defaultMb -gt 0) {
+        $script:ResolvedSizeMB = [int]$defaultMb
+        $script:StorageSizeRule = "auto by storage type: $(Get-StorageTypeLabel) -> $defaultMb MiB"
+        $script:StorageSizeProbe = ''
+        return
+    }
+    $probeOut = Invoke-AndroidOtherStorageProbe
+    $parts = $probeOut -split '\|'
+    $probeMbs = if ($parts.Count -ge 1) { $parts[0] } else { '0' }
+    $chosen = 1024
+    if ($probeMbs -match '^\d+$' -and [int]$probeMbs -gt 0) {
+        $pm = [int]$probeMbs
+        if ($pm -lt 80) { $chosen = 256 }
+        elseif ($pm -lt 250) { $chosen = 1024 }
+        elseif ($pm -lt 700) { $chosen = 3072 }
+        else { $chosen = 5120 }
+        $script:StorageSizeRule = "auto by probe (other storage): write probe $probeMbs MB/s -> $chosen MiB (fast storage gets a larger file)"
+        $script:StorageSizeProbe = "$probeMbs MB/s write probe; probe file deleted"
+    }
+    else {
+        $script:StorageSizeRule = "auto fallback (other storage): probe failed -> $chosen MiB"
+        $script:StorageSizeProbe = 'probe failed'
+    }
+    $script:ResolvedSizeMB = $chosen
+}
+
 function Invoke-StorageTest {
     Add-Section 'Storage Speed Test'
 
-    $sizeMb = $script:StorageTestMB
+    Resolve-StorageTestSize
+    $sizeMb = $script:ResolvedSizeMB
     $dfLine = ''
     foreach ($l in (Get-Lines $script:DfData)) {
         $t = $l.Trim()
@@ -1483,7 +1675,14 @@ function Invoke-StorageTest {
     }
     $needK = [int64]$sizeMb * 1024 + 524288
 
+    Add-Row 'Storage Type' (Get-StorageTypeLabel)
+    Add-Row 'Drive Model' $(if ($script:StorageModel) { $script:StorageModel } else { 'N/A' })
+    Add-Row 'Drive Serial' $(if ($script:StorageSerial) { $script:StorageSerial } else { 'N/A' })
+    Add-Row 'NAND Maker' $(if ($script:StorageNand) { $script:StorageNand } else { 'N/A (not exposed)' })
+    Add-Row 'Drive Controller' $(if ($script:StorageController) { $script:StorageController } else { 'N/A' })
     Add-Row 'Test Size' (ConvertTo-MbSizeText $sizeMb)
+    Add-Row 'Size Rule' $(if ($script:StorageSizeRule) { $script:StorageSizeRule } else { 'auto' })
+    if ($script:StorageSizeProbe) { Add-Row 'Size Probe' $script:StorageSizeProbe }
     Add-Row 'Target' '/data/local/tmp'
 
     if ($availK -lt $needK) {
@@ -2047,9 +2246,16 @@ if ($StorageTest -or $RamTest -or $StressTest -or $Benchmark) {
         $script:DoRamTest = [bool]$RamTest
         $script:DoCpuTest = [bool]$StressTest
     }
-    $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
-    if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
-        Fail '-StorageSize must be between 64 MiB and 16384 MiB'
+    if ([string]::IsNullOrWhiteSpace($StorageSize) -or $StorageSize -ieq 'auto') {
+        $script:StorageSizeAuto = $true
+        $script:StorageTestMB = 0
+    }
+    else {
+        $script:StorageSizeAuto = $false
+        $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
+        if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
+            Fail '-StorageSize must be between 64 MiB and 16384 MiB'
+        }
     }
     $script:StressSeconds = $StressSeconds
 }
@@ -2057,9 +2263,16 @@ elseif ($Deep) {
     $script:DoStorageTest = $true
     $script:DoRamTest = $true
     $script:DoCpuTest = $true
-    $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
-    if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
-        Fail '-StorageSize must be between 64 MiB and 16384 MiB'
+    if ([string]::IsNullOrWhiteSpace($StorageSize) -or $StorageSize -ieq 'auto') {
+        $script:StorageSizeAuto = $true
+        $script:StorageTestMB = 0
+    }
+    else {
+        $script:StorageSizeAuto = $false
+        $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
+        if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
+            Fail '-StorageSize must be between 64 MiB and 16384 MiB'
+        }
     }
     $script:StressSeconds = $StressSeconds
 }

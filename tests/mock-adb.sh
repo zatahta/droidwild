@@ -27,6 +27,20 @@ if (( ! seen )); then
   exit 0
 fi
 
+if [[ "$sh_cmd" == *"storage_type="* ]]; then
+  cat <<'MOCK_STORAGE_EOF'
+storage_type=ufs
+storage_node=sda
+storage_model=SAMSUNG UFS 3.1 128GB
+storage_serial=UFSMOCK123456
+storage_nand=SAMSUNG
+storage_controller=ufshcd (1d84000.ufshc)
+storage_vendor=SAMSUNG
+storage_firmware=0001
+MOCK_STORAGE_EOF
+  exit 0
+fi
+
 case "$sh_cmd" in
   "getprop")
     cat <<'EOF'
@@ -262,6 +276,13 @@ EOF
     ;;
   "dd if=/dev/zero of=/data/local/tmp/droidwild-storage-test-"*)
     sleep 0.05
+    exit 0
+    ;;
+  "dd if=/dev/zero of=/data/local/tmp/droidwild-size-probe-"*)
+    sleep 0.05
+    exit 0
+    ;;
+  "rm -f /data/local/tmp/droidwild-size-probe-"*)
     exit 0
     ;;
   "test -f /data/local/tmp/droidwild-storage-test-"*)

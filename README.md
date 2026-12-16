@@ -33,11 +33,11 @@ Connect an Android phone with USB debugging enabled, run `dw` (or `./droidwild.z
 ```zsh
 ./install.sh
 dw                         # full audit
-dw --deep                  # deeper check (non-redacted, real identifiers)
+dw --deep                  # deeper check + storage/RAM/CPU tests (non-redacted)
 dw --deep --redact         # deeper check, identifiers masked
 dw --output ~/Desktop/android-report           # non-redacted reports
 dw --redact --output ~/Desktop/android-report  # redacted reports
-dw --storage-test          # 2 GiB temp-file storage speed test + score
+dw --storage-test          # auto-sized storage speed test + score
 dw --ram-test              # RAM check (capacity/pressure/bandwidth) + score
 dw --stress-test           # 30s all-core CPU stress test + score
 dw --benchmark             # storage + RAM + CPU tests + overall device score
@@ -67,12 +67,12 @@ Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep
 
 | Option | What it does |
 |---|---|
-| `--deep` | Adds apps, disabled packages, system package count, default launcher, accessibility services and sensors **plus** the storage speed test (2 GiB temp file), RAM test, CPU stress test and benchmark scorecard. |
+| `--deep` | Adds apps, disabled packages, system package count, default launcher, accessibility services and sensors **plus** the auto-sized storage speed test, RAM test, CPU stress test, drive details and benchmark scorecard. |
 | `--redact` | Masks serial, Android ID, device name, hostname, Wi-Fi/Bluetooth MACs, IPv4 addresses, SSID and UUIDs. |
 | `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-S20_20261215-200147.log`; uses the phone's Device Name setting, sanitized for filenames; `REDACTED` when `--redact` is set). |
 | `-s ID`, `--serial ID` | Use a specific device serial instead of the first connected authorized device. |
-| `--storage-test` | Test-only mode: 2 GiB temp-file storage speed test (write+sync, read) with storage score. |
-| `--storage-size SIZE` | Storage test size: `2G` (default), `2048M` or `2048` (64-16384 MiB). |
+| `--storage-test` | Test-only mode: auto-sized temp-file storage speed test (write+sync, read) with storage score. |
+| `--storage-size SIZE` | Optional storage test size override: e.g. `2G`, `2048M` or `2048` (64-16384 MiB). Default is auto by storage type. |
 | `--ram-test` | Test-only mode: RAM capacity/available/swap, memory copy bandwidth proxy and RAM score. |
 | `--stress-test` | Test-only mode: all-core CPU stress test + hash throughput before/after + CPU score. |
 | `--stress-seconds N` | Stress duration in seconds (5-600, default 30). |
@@ -85,11 +85,11 @@ Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep
 
 | Option | What it does |
 |---|---|
-| `-Deep` | Same as `--deep`, including storage, RAM and CPU tests plus the scorecard. |
+| `-Deep` | Same as `--deep`, including storage, RAM and CPU tests, drive details plus the scorecard. |
 | `-Redact` | Same as `--redact`. |
 | `-OutputDir DIR` | Same as `--output DIR`. |
 | `-Serial ID` | Same as `--serial ID`. |
-| `-StorageTest` / `-StorageSize SIZE` | Same as `--storage-test` / `--storage-size`. |
+| `-StorageTest` / `-StorageSize SIZE` | Same as `--storage-test` / auto-sized `--storage-size` override. |
 | `-RamTest` | Same as `--ram-test`. |
 | `-StressTest` / `-StressSeconds N` | Same as `--stress-test` / `--stress-seconds`. |
 | `-Benchmark` | Same as `--benchmark`. |
@@ -116,6 +116,20 @@ Typical first-time setup on the phone: enable Developer options (tap Build numbe
 ## Benchmark tests & score scale
 
 Benchmark flags run **only** the requested tests (not the full audit); reports can still be exported with `--output` / `-OutputDir` using the same device-name + date filenames. GPU stress is intentionally **not** included (no app/root install required). Android shell has no direct-I/O dd flag here, so read speed may benefit from page cache; write speed is the more reliable storage number.
+
+### Automatic storage test size & drive details
+
+`--storage-test` (and the storage test inside `--deep` / `--benchmark`) detects the storage type first and picks the temp-file size automatically:
+
+| Detected storage | Test file size |
+|---|---|
+| HDD | 256 MiB (under 500 MB) |
+| eMMC | 1024 MiB (1 GiB) |
+| UFS | 3072 MiB (3 GiB) |
+| NVMe | 5120 MiB (5 GiB) |
+| Other / unknown | 64 MiB write probe: < 80 MB/s → 256 MiB; < 250 MB/s → 1024 MiB; < 700 MB/s → 3072 MiB; ≥ 700 MB/s → 5120 MiB |
+
+The test file and probe file live in `/data/local/tmp` and are deleted after the test (also on interrupt). Override with `--storage-size` / `-StorageSize`. Storage output lists drive type, model, serial, NAND maker (when exposed; may be `N/A` on locked builds), controller, vendor and firmware, plus a readable **Drive Type / Model / Serial / NAND Maker / Drive Controller** block in the Storage and Storage Speed Test sections.
 
 | Score | Rating |
 |---|---|

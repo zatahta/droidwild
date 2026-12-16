@@ -14,6 +14,9 @@ All notable changes to droidwild are documented here.
 ## [Unreleased]
 
 ### Changed
+- Storage benchmark size is now automatic by detected storage type: HDD 256 MiB (under 500 MB), eMMC 1024 MiB (1 GiB), UFS 3072 MiB (3 GiB), NVMe 5120 MiB (5 GiB). Other/unknown storage runs a 64 MiB write probe and scales the file size (256/1024/3072/5120 MiB) by probe speed. `--storage-size` / `-StorageSize` remains an optional manual override.
+- Added full drive detail reporting in Storage and Storage Speed Test sections: drive type, drive node, model, serial, NAND maker (when exposed), controller, vendor and firmware; serial is included in `--redact` masking.
+- Test and size-probe files in `/data/local/tmp` are always deleted after testing (including interrupt cleanup).
 - `--deep` / `-Deep` now also runs the storage speed test (2 GiB default), RAM test, CPU stress test (30s default) and benchmark scorecard, appended after the Deep Check section and before Summary. `--storage-size` / `--stress-seconds` apply; `--deep --redact` masks identifiers in the test output too.
 - Report files from `-OutputDir` / `--output` are now named `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` (Android Device Name setting, sanitized for filenames; falls back to model) instead of `droidwild-YYYYMMDD-HHMMSS.*`. Under `-Redact` / `--redact` the device tag is `REDACTED`.
 

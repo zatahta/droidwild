@@ -21,7 +21,7 @@ BENCH_MODE=0
 DO_STORAGE_TEST=0
 DO_RAM_TEST=0
 DO_CPU_TEST=0
-STORAGE_TEST_MB=2048
+STORAGE_TEST_MB="auto"
 STRESS_SECONDS=30
 OUTDIR=""
 SERIAL=""
@@ -88,6 +88,16 @@ BENCH_OVERALL_SCORE=""
 BENCH_STORAGE_METRIC=""
 BENCH_RAM_METRIC=""
 BENCH_CPU_METRIC=""
+STORAGE_TYPE=""
+STORAGE_NODE=""
+STORAGE_MODEL=""
+STORAGE_SERIAL=""
+STORAGE_NAND=""
+STORAGE_CONTROLLER=""
+STORAGE_VENDOR=""
+STORAGE_FIRMWARE=""
+STORAGE_SIZE_RULE=""
+STORAGE_SIZE_PROBE=""
 
 # Benchmark score scale (shared across gowild / macwild / droidwild)
 STORAGE_SCORE_FLOOR=50
@@ -248,8 +258,10 @@ Options:
   -o, --output DIR    Write reports to DIR: .log, .json, .html and .csv.
   -s, --serial ID     Use a specific device serial (default: first connected
                       authorized device).
-  --storage-test      Run ONLY a 2 GiB temp-file storage speed test (default size).
-  --storage-size SIZE Storage test size: e.g. 2G (default), 2048M or 2048.
+  --storage-test      Run ONLY an auto-sized temp-file storage speed test.
+  --storage-size SIZE Storage test size override (e.g. 2G, 2048M or 2048).
+                      Default: auto by storage type (HDD 256M, eMMC 1G,
+                      UFS 3G, NVMe 5G; other types probe speed and scale).
   --ram-test          Run ONLY the RAM check (capacity/pressure/bandwidth).
   --stress-test       Run ONLY the CPU stress test (all cores) with a score.
   --stress-seconds N  Stress-test duration in seconds (5-600, default 30).
@@ -347,12 +359,16 @@ parse_args() {
   done
   (( $# )) && die "unexpected argument: $1 (try --help)"
 
-  case "$STORAGE_TEST_MB" in
-    *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}" ;;
-    *[Mm]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Mm]}" ;;
-  esac
-  [[ "$STORAGE_TEST_MB" == <-> ]] || die "--storage-size must look like 2G, 2048M or 2048 (MiB)"
-  (( STORAGE_TEST_MB >= 64 && STORAGE_TEST_MB <= 16384 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
+  if [[ "$STORAGE_TEST_MB" == [Aa][Uu][Tt][Oo] ]]; then
+    STORAGE_TEST_MB="auto"
+  else
+    case "$STORAGE_TEST_MB" in
+      *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}" ;;
+      *[Mm]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Mm]}" ;;
+    esac
+    [[ "$STORAGE_TEST_MB" == <-> ]] || die "--storage-size must be auto or look like 2G, 2048M or 2048 (MiB)"
+    (( STORAGE_TEST_MB >= 64 && STORAGE_TEST_MB <= 16384 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
+  fi
 
   [[ "$STRESS_SECONDS" == <-> ]] || die "--stress-seconds must be an integer between 5 and 600"
   (( STRESS_SECONDS >= 5 && STRESS_SECONDS <= 600 )) || die "--stress-seconds must be between 5 and 600"
@@ -576,6 +592,7 @@ collect_device_data() {
   ROOT_CHECK="$(adb_sh "command -v su 2>/dev/null; pm list packages | grep -Ei 'magisk|superuser|kernelsu|topjohnwu' 2>/dev/null")"
   BAT_FULL_RAW="$(adb_shell cat /sys/class/power_supply/battery/charge_full)"
   BAT_DESIGN_RAW="$(adb_shell cat /sys/class/power_supply/battery/charge_full_design)"
+  collect_android_storage_details
 
   # Register identifiers for --redact (applied retroactively before rendering)
   add_term "$(prop ro.serialno)"
@@ -585,6 +602,122 @@ collect_device_data() {
   add_term "$(prop ro.boot.hostname)"
   add_term "$(prop ro.boot.wifimacaddr)"
   add_term "$(prop ro.boot.btmacaddr)"
+  add_term "$STORAGE_SERIAL"
+}
+
+collect_android_storage_details() {
+  local script out
+  script="$(cat <<'SHEOF'
+boot=$(getprop ro.boot.bootdevice 2>/dev/null)
+rd() { if [ -r "$1" ]; then cat "$1" 2>/dev/null | tr -d "\r\n"; fi; }
+blks=""
+for d in /sys/block/*; do
+  n=${d##*/}
+  case "$n" in loop*|ram*|zram*|dm-*|md*|sr*) continue;; esac
+  blks="$blks $n"
+done
+pick=""
+for pref in nvme sd mmcblk; do
+  for n in $blks; do
+    case "$n" in
+      ${pref}*) if [ -z "$pick" ]; then pick=$n; fi;;
+    esac
+  done
+done
+if [ -z "$pick" ]; then pick=$(echo $blks | awk '{print $1}'); fi
+base="/sys/block/$pick"
+rot=$(rd "$base/queue/rotational")
+vendor=$(rd "$base/device/vendor")
+model=$(rd "$base/device/model")
+name=$(rd "$base/device/name")
+serial=$(rd "$base/device/serial")
+manfid=$(rd "$base/device/manfid")
+devtype=$(rd "$base/device/type")
+fw=$(rd "$base/device/firmware_rev")
+procnames=""
+for h in /sys/class/scsi_host/host*; do
+  p=$(rd "$h/proc_name"); if [ -n "$p" ]; then procnames="$procnames $p"; fi
+done
+ufs_present=0
+if [ -d /sys/class/ufs ]; then ufs_present=1; fi
+case "$boot" in *ufs*) ufs_present=1;; esac
+case "$procnames" in *ufshcd*|*ufs*) ufs_present=1;; esac
+nvme_cls=""
+for x in /sys/class/nvme/nvme*; do if [ -d "$x" ]; then nvme_cls="$x"; break; fi; done
+stype="other"
+case "$pick" in
+  nvme*) stype="nvme";;
+  mmcblk*)
+    if [ "$devtype" = "SD" ]; then stype="other"; else stype="emmc"; fi;;
+  sd*)
+    if [ "$ufs_present" = "1" ]; then stype="ufs"
+    elif [ "$rot" = "1" ]; then stype="hdd"
+    else stype="other"; fi;;
+esac
+case "$boot" in *ufshc*|*ufs*) if [ "$stype" = "other" ] || [ -z "$pick" ]; then stype="ufs"; fi;; esac
+if [ -z "$model" ]; then
+  if [ "$stype" = "emmc" ] || [ "$stype" = "ufs" ]; then model="$name"; fi
+fi
+nand=""
+case "$manfid" in
+  0x15|15) nand="Samsung";;
+  0x90|90) nand="SK Hynix";;
+  0x2c|2c) nand="Micron";;
+  0x45|45) nand="SanDisk/Western Digital";;
+  0x11|11|0x98|98) nand="Toshiba/Kioxia";;
+  0x70|70) nand="Kingston";;
+  "") ;;
+  *) nand="JEDEC $manfid";;
+esac
+if [ -z "$nand" ] && [ -n "$vendor" ]; then nand="$vendor"; fi
+ctrl=""
+case "$pick" in
+  nvme*) ctrl=$(rd "$nvme_cls/model"); if [ -z "$ctrl" ]; then ctrl="NVMe controller"; fi;;
+  mmcblk*) ctrl="MMC/eMMC host controller";;
+  sd*) ctrl=$(echo $procnames | awk '{print $1}'); if [ -z "$ctrl" ]; then if [ "$stype" = "ufs" ]; then ctrl="UFS host controller"; else ctrl="SCSI/SATA controller"; fi; fi;;
+  *) ctrl=$(echo $procnames | awk '{print $1}');;
+esac
+if [ -n "$boot" ]; then ctrl="$ctrl ($boot)"; fi
+echo "storage_type=$stype"
+echo "storage_node=$pick"
+echo "storage_model=$model"
+echo "storage_serial=$serial"
+echo "storage_nand=$nand"
+echo "storage_controller=$ctrl"
+echo "storage_vendor=$vendor"
+echo "storage_firmware=$fw"
+SHEOF
+)"
+  out="$(adb_sh "$script")"
+  STORAGE_TYPE="$(bench_helper_kv "$out" "storage_type")"
+  STORAGE_NODE="$(bench_helper_kv "$out" "storage_node")"
+  STORAGE_MODEL="$(bench_helper_kv "$out" "storage_model")"
+  STORAGE_SERIAL="$(bench_helper_kv "$out" "storage_serial")"
+  STORAGE_NAND="$(bench_helper_kv "$out" "storage_nand")"
+  STORAGE_CONTROLLER="$(bench_helper_kv "$out" "storage_controller")"
+  STORAGE_VENDOR="$(bench_helper_kv "$out" "storage_vendor")"
+  STORAGE_FIRMWARE="$(bench_helper_kv "$out" "storage_firmware")"
+  [[ -n "$STORAGE_TYPE" ]] || STORAGE_TYPE="other"
+}
+
+storage_type_label() {
+  case "$1" in
+    hdd) print -r -- "HDD (hard disk drive)" ;;
+    emmc) print -r -- "eMMC (embedded flash)" ;;
+    ufs) print -r -- "UFS (Universal Flash Storage)" ;;
+    nvme) print -r -- "NVMe SSD" ;;
+    *) print -r -- "Other/unknown (${1:-unknown})" ;;
+  esac
+}
+
+storage_type_default_mb() {
+  case "$1" in
+    hdd) print -r -- 256 ;;
+    emmc) print -r -- 1024 ;;
+    ufs) print -r -- 3072 ;;
+    nvme) print -r -- 5120 ;;
+    *) print -r -- "" ;;
+  esac
 }
 
 get_crypto_summary() {
@@ -864,6 +997,17 @@ collect_storage() {
   local ds
   ds="$(printf '%s\n' "$DUMPSYS_DISKSTATS" | grep -iE 'lifetime|Data-Free|Cache-Free|System-Free|Metadata-Free' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+/ /g' | head -4 | join_lines)"
   row "Disk Stats" "${ds:-N/A}"
+
+  row "Drive Type" "$(storage_type_label "$STORAGE_TYPE")"
+  row "Drive Node" "${STORAGE_NODE:-N/A}"
+  row "Drive Model" "${STORAGE_MODEL:-N/A}"
+  row "Drive Serial" "${STORAGE_SERIAL:-N/A}"
+  row "NAND Maker" "${STORAGE_NAND:-N/A (not exposed)}"
+  row "Drive Controller" "${STORAGE_CONTROLLER:-N/A}"
+  if [[ -n "$STORAGE_VENDOR" ]]; then
+    row "Drive Vendor" "$STORAGE_VENDOR"
+  fi
+  row "Drive Firmware" "${STORAGE_FIRMWARE:-N/A}"
 
   ENCRYPTION_STATE="$(get_crypto_state_class)"
   row "Encryption State" "$(get_crypto_summary)"
@@ -1606,6 +1750,11 @@ score_from_metric() {
   }'
 }
 
+bench_helper_kv() {
+  local text="$1" key="$2"
+  printf '%s\n' "$text" | awk -F= -v k="$key" '$1 == k { print $2; exit }'
+}
+
 score_label() {
   local n="${1%%.*}"
   [[ "$n" == <-> ]] || n=0
@@ -1636,17 +1785,79 @@ android_cpu_cores() {
   print -r -- "$n"
 }
 
+probe_android_other_storage() {
+  local probe="/data/local/tmp/droidwild-size-probe-$$.bin"
+  BENCH_ADB_FILE="$probe"
+  local t0 t1 secs mbs
+  t0="$(bench_time_sec)"
+  adb_capture_to 180 -s "$SERIAL" shell "dd if=/dev/zero of=$probe bs=1048576 count=64 2>/dev/null" >/dev/null 2>&1
+  adb_capture_to 60 -s "$SERIAL" shell "sync" >/dev/null 2>&1
+  t1="$(bench_time_sec)"
+  adb_capture_to 30 -s "$SERIAL" shell "rm -f $probe" >/dev/null 2>&1 || true
+  BENCH_ADB_FILE=""
+  secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0.001) d=0.001; printf "%.3f", d }')"
+  mbs="$(awk -v s="$secs" 'BEGIN { printf "%.0f", (64.0 * 1048576.0 / 1000000.0) / s }')"
+  print -r -- "${mbs}|${secs}"
+}
+
+resolve_storage_test_size() {
+  local type="$STORAGE_TYPE"
+  [[ -n "$type" ]] || type="other"
+  if [[ "$STORAGE_TEST_MB" != "auto" ]]; then
+    RESOLVED_SIZE_MB="$STORAGE_TEST_MB"
+    STORAGE_SIZE_RULE="manual override (--storage-size ${STORAGE_TEST_MB} MiB)"
+    STORAGE_SIZE_PROBE=""
+    return
+  fi
+  local default_mb
+  default_mb="$(storage_type_default_mb "$type")"
+  if [[ -n "$default_mb" ]]; then
+    RESOLVED_SIZE_MB="$default_mb"
+    STORAGE_SIZE_RULE="auto by storage type: $(storage_type_label "$type") -> ${default_mb} MiB"
+    STORAGE_SIZE_PROBE=""
+    return
+  fi
+  local probe_out probe_mbs probe_secs chosen
+  probe_out="$(probe_android_other_storage)"
+  probe_mbs="${probe_out%%|*}"
+  probe_secs="${probe_out#*|}"
+  chosen=1024
+  if [[ "$probe_mbs" == <-> && "$probe_mbs" -gt 0 ]]; then
+    if (( probe_mbs < 80 )); then chosen=256
+    elif (( probe_mbs < 250 )); then chosen=1024
+    elif (( probe_mbs < 700 )); then chosen=3072
+    else chosen=5120; fi
+    STORAGE_SIZE_RULE="auto by probe (other storage): write probe ${probe_mbs} MB/s -> ${chosen} MiB (fast storage gets a larger file)"
+    STORAGE_SIZE_PROBE="${probe_mbs} MB/s write probe; probe file deleted"
+  else
+    STORAGE_SIZE_RULE="auto fallback (other storage): probe failed -> ${chosen} MiB"
+    STORAGE_SIZE_PROBE="probe failed"
+  fi
+  RESOLVED_SIZE_MB="$chosen"
+}
+
 run_storage_test() {
   section "Storage Speed Test"
 
-  local size_mb="$STORAGE_TEST_MB"
+  local size_mb
+  resolve_storage_test_size
+  size_mb="$RESOLVED_SIZE_MB"
   local df_line total_k avail_k need_k
   df_line="$(printf '%s\n' "$DF_DATA" | awk 'NF >= 5 { line=$0 } END { print line }')"
   avail_k="$(printf '%s\n' "$df_line" | awk '{ print $(NF-2) }')"
   [[ "$avail_k" == <-> ]] || avail_k=0
   need_k=$(( size_mb * 1024 + 524288 ))
 
+  row "Storage Type" "$(storage_type_label "$STORAGE_TYPE")"
+  row "Drive Model" "${STORAGE_MODEL:-N/A}"
+  row "Drive Serial" "${STORAGE_SERIAL:-N/A}"
+  row "NAND Maker" "${STORAGE_NAND:-N/A (not exposed)}"
+  row "Drive Controller" "${STORAGE_CONTROLLER:-N/A}"
   row "Test Size" "${size_mb} MiB ($(awk -v m="$size_mb" 'BEGIN { printf "%.1f", m/1024 }') GiB)"
+  row "Size Rule" "${STORAGE_SIZE_RULE:-auto}"
+  if [[ -n "$STORAGE_SIZE_PROBE" ]]; then
+    row "Size Probe" "$STORAGE_SIZE_PROBE"
+  fi
   row "Target" "/data/local/tmp"
 
   if (( avail_k < need_k )); then
