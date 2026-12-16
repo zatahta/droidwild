@@ -2,6 +2,15 @@
 
 All notable changes to droidwild are documented here.
 
+## [1.1.0] - 2026-12-16
+
+### Added
+- Test-only benchmark modes for zsh and PowerShell: `--storage-test` / `-StorageTest` (2 GiB temp file in `/data/local/tmp`, write+sync/read with cleanup, default `--storage-size 2G`), `--ram-test` / `-RamTest` (RAM capacity/available/swap + copy-bandwidth proxy), `--stress-test` / `-StressTest` (all-core busy loops, hash throughput before/after stress, thermal stability, default 30s) and `--benchmark` / `-Benchmark` (all three tests).
+- Shared score scale (Excellent/Very Good/Good/Average/Below Average/Bad), component scores and overall device score; reference anchors MacBook Air M2 = 57 (Good), Samsung Galaxy S20 5G (Android 16) = 42 (Average).
+- GPU stress skipped and marked Skipped in reports; RAM integrity test skipped when it would require root or a sideloaded app.
+- README quick-start benchmark lines, options, score scale and hardware-condition suggestions.
+- Mock ADB fixture extended to exercise benchmark paths.
+
 ## [Unreleased]
 
 ### Changed

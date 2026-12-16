@@ -53,14 +53,16 @@ jobs:
           export DROIDWILD_ADB="$PWD/tests/mock-adb.sh"
           "$RUNNER_TEMP/bin/dw" --deep --no-color --output out-zsh
           ./droidwild.zsh --deep --redact --no-color --output out-zsh-redact
+          ./droidwild.zsh --benchmark --storage-size 64 --stress-seconds 5 --no-color --output out-zsh-bench
           python3 - <<'PY'
           import glob, json, csv
-          for pattern in ("out-zsh/*.json", "out-zsh-redact/*.json"):
+          for pattern in ("out-zsh/*.json", "out-zsh-redact/*.json", "out-zsh-bench/*.json"):
               files = glob.glob(pattern)
               assert files, f"missing JSON for {pattern}"
               d = json.load(open(files[0]))
               assert d["tool"] == "droidwild"
-              assert len(d["sections"]) >= 8
+              min_sections = 4 if "bench" in pattern else 8
+              assert len(d["sections"]) >= min_sections
           red = json.load(open(glob.glob("out-zsh-redact/*.json")[0]))
           assert red["redacted"] is True
           for p in ("out-zsh/*.html", "out-zsh/*.csv", "out-zsh/*.log"):
@@ -78,14 +80,16 @@ jobs:
           $env:DROIDWILD_ADB = (Join-Path $PWD "tests/mock-adb.sh")
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -NoColor -OutputDir out-ps
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -Redact -NoColor -OutputDir out-ps-redact
+          pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Benchmark -StorageSize 64 -StressSeconds 5 -NoColor -OutputDir out-ps-bench
           python3 - <<'PY'
           import glob, json
-          for pattern in ("out-ps/*.json", "out-ps-redact/*.json"):
+          for pattern in ("out-ps/*.json", "out-ps-redact/*.json", "out-ps-bench/*.json"):
               files = glob.glob(pattern)
               assert files, f"missing JSON for {pattern}"
               d = json.load(open(files[0]))
               assert d["tool"] == "droidwild"
-              assert len(d["sections"]) >= 8
+              min_sections = 4 if "bench" in pattern else 8
+              assert len(d["sections"]) >= min_sections
           red = json.load(open(glob.glob("out-ps-redact/*.json")[0]))
           assert red["redacted"] is True
           for f in glob.glob("out-ps-redact/*"):
@@ -104,3 +108,5 @@ jobs:
             out-zsh-redact/
             out-ps/
             out-ps-redact/
+            out-zsh-bench/
+            out-ps-bench/

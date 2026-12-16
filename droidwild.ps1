@@ -10,6 +10,13 @@
 param(
     [switch]$Deep,
     [switch]$Redact,
+    [switch]$StorageTest,
+    [string]$StorageSize = '2G',
+    [switch]$RamTest,
+    [switch]$StressTest,
+    [ValidateRange(5, 600)]
+    [int]$StressSeconds = 30,
+    [switch]$Benchmark,
     [Alias('o')]
     [string]$OutputDir = '',
     [Alias('s')]
@@ -23,7 +30,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '1.0.1'
+$script:AppVersion = '1.1.0'
 $script:AppName = 'droidwild'
 $script:ColorOn = $false
 $script:Adb = ''
@@ -84,6 +91,29 @@ $script:SummaryIssues = 0
 $script:SummaryWarnings = 0
 $script:SummaryFindings = @()
 $script:Verdict = ''
+
+# Benchmark state
+$script:BenchMode = $false
+$script:DoStorageTest = $false
+$script:DoRamTest = $false
+$script:DoCpuTest = $false
+$script:StorageTestMB = 2048
+$script:BenchAdbFile = ''
+$script:BenchStorageScore = ''
+$script:BenchRamScore = ''
+$script:BenchCpuScore = ''
+$script:BenchOverallScore = ''
+$script:BenchStorageMetric = ''
+$script:BenchRamMetric = ''
+$script:BenchCpuMetric = ''
+
+# Benchmark score scale (shared across gowild / macwild / droidwild)
+$script:StorageScoreFloor = 50
+$script:StorageScoreCap = 50000
+$script:RamScoreFloor = 500
+$script:RamScoreCap = 200000
+$script:CpuScoreFloor = 100
+$script:CpuScoreCap = 100000
 
 # ---------------------------------------------------------------------------
 # Basic helpers
@@ -239,6 +269,12 @@ Options:
   -Redact              Mask serial numbers, Android ID, device name, Wi-Fi/
                        Bluetooth MAC addresses, IPv4 addresses and SSID.
   -OutputDir DIR       Write reports to DIR: .log, .json, .html and .csv.
+  -StorageTest         Run ONLY a 2 GiB temp-file storage speed test.
+  -StorageSize SIZE    Storage test size: 2G (default), 2048M or 2048.
+  -RamTest             Run ONLY the RAM check (capacity/pressure/bandwidth).
+  -StressTest          Run ONLY the CPU stress test (all cores) with score.
+  -StressSeconds N     Stress-test duration in seconds (5-600, default 30).
+  -Benchmark           Run storage + RAM + CPU tests and compute overall score.
   -Serial ID           Use a specific device serial (default: first connected
                        authorized device).
   -NoColor             Disable ANSI colors (also honors NO_COLOR).
@@ -306,14 +342,14 @@ function Invoke-AdbProcess {
 }
 
 function Invoke-AdbShell {
-    param([string[]]$CmdArgs)
+    param([string[]]$CmdArgs, [int]$TimeoutSec = 20)
     $all = @('-s', $script:Serial, 'shell') + $CmdArgs
-    return (Invoke-AdbProcess -Arguments $all)
+    return (Invoke-AdbProcess -Arguments $all -TimeoutSec $TimeoutSec)
 }
 
 function Invoke-AdbSh {
-    param([string]$Command)
-    return (Invoke-AdbProcess -Arguments @('-s', $script:Serial, 'shell', $Command))
+    param([string]$Command, [int]$TimeoutSec = 20)
+    return (Invoke-AdbProcess -Arguments @('-s', $script:Serial, 'shell', $Command) -TimeoutSec $TimeoutSec)
 }
 
 function Find-Adb {
@@ -1350,6 +1386,353 @@ function Apply-Redaction {
 }
 
 # ---------------------------------------------------------------------------
+# Benchmark / test suite (storage, RAM, CPU stress)
+# ---------------------------------------------------------------------------
+function Convert-StorageSizeToMB {
+    param([string]$Value)
+    $v = Get-Trim $Value
+    if ($v -match '^(?i)(\d+)\s*([GM])$') {
+        $num = [int]$Matches[1]
+        if ($Matches[2] -ieq 'G') { $num = $num * 1024 }
+        return $num
+    }
+    if ($v -match '^\d+$') { return [int]$v }
+    Fail "--storage-size / -StorageSize must look like 2G, 2048M or 2048 (MiB)"
+}
+
+function ConvertTo-MbSizeText {
+    param([int]$Mb)
+    return "$Mb MiB ($(Format-Num ($Mb / 1024.0) '0.0') GiB)"
+}
+
+function Get-ScoreFromMetric {
+    param([double]$Metric, [double]$Floor, [double]$Cap)
+    if ($Metric -le 0 -or $Floor -le 0 -or $Cap -le $Floor) { return 0 }
+    $s = 100.0 * [Math]::Log($Metric / $Floor) / [Math]::Log($Cap / $Floor)
+    if ($s -lt 0) { $s = 0 }
+    if ($s -gt 100) { $s = 100 }
+    return [int][Math]::Round($s)
+}
+
+function Get-ScoreLabel {
+    param([int]$Score)
+    if ($Score -ge 85) { return 'Excellent' }
+    if ($Score -ge 70) { return 'Very Good' }
+    if ($Score -ge 55) { return 'Good' }
+    if ($Score -ge 40) { return 'Average' }
+    if ($Score -ge 25) { return 'Below Average' }
+    return 'Bad'
+}
+
+function Get-ScoreText {
+    param([int]$Score)
+    return "$Score / 100 ($(Get-ScoreLabel $Score))"
+}
+
+function Get-AndroidCpuCores {
+    $n = 0
+    foreach ($l in (Get-Lines $script:CpuPresent)) {
+        if ($l.Trim() -match '^cpu[0-9]+$') { $n++ }
+    }
+    if ($n -eq 0) {
+        foreach ($l in (Get-Lines $script:Cpuinfo)) {
+            if ($l -match '^processor\s*:') { $n++ }
+        }
+    }
+    if ($n -eq 0) { $n = 1 }
+    return $n
+}
+
+function Remove-BenchAdbFile {
+    if ($script:BenchAdbFile) {
+        try { Invoke-AdbSh "rm -f $($script:BenchAdbFile)" -TimeoutSec 30 | Out-Null } catch { }
+        $script:BenchAdbFile = ''
+    }
+}
+
+function Invoke-AndroidHashBench {
+    param([string]$Algo, [int]$Cores, [int]$PerCoreMB = 64)
+    $cmd = 'i=0; while [ $i -lt ' + $Cores + ' ]; do (dd if=/dev/zero bs=1048576 count=' + $PerCoreMB + ' 2>/dev/null | ' + $Algo + ' > /dev/null) & i=$((i+1)); done; wait'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try { Invoke-AdbSh $cmd -TimeoutSec 300 | Out-Null } catch { }
+    $sw.Stop()
+    $sec = $sw.Elapsed.TotalSeconds
+    if ($sec -le 0.02) { return "0|$(Format-Num $sec '0.000')|$Algo" }
+    $totalMb = $Cores * $PerCoreMB
+    $metric = [Math]::Round(($totalMb * 1048576.0 / 1000000.0) / $sec)
+    return "$metric|$(Format-Num $sec '0.000')|$Algo"
+}
+
+function Invoke-StorageTest {
+    Add-Section 'Storage Speed Test'
+
+    $sizeMb = $script:StorageTestMB
+    $dfLine = ''
+    foreach ($l in (Get-Lines $script:DfData)) {
+        $t = $l.Trim()
+        if ($t.Length -gt 0) {
+            $parts = $t -split '\s+'
+            if ($parts.Count -ge 5) { $dfLine = $t }
+        }
+    }
+    $availK = 0
+    if ($dfLine) {
+        $parts = $dfLine -split '\s+'
+        $n = $parts.Count
+        if ($parts[$n - 3] -match '^\d+$') { $availK = [int64]$parts[$n - 3] }
+    }
+    $needK = [int64]$sizeMb * 1024 + 524288
+
+    Add-Row 'Test Size' (ConvertTo-MbSizeText $sizeMb)
+    Add-Row 'Target' '/data/local/tmp'
+
+    if ($availK -lt $needK) {
+        Add-Row 'Status' "Skipped: not enough free space on /data (need $([int]($needK / 1024)) MiB free, have $([int]($availK / 1024)) MiB)"
+        Add-Note 'No temporary file was created on the phone.'
+        $script:BenchStorageScore = ''
+        $script:BenchStorageMetric = ''
+        return
+    }
+
+    $remotePath = "/data/local/tmp/droidwild-storage-test-$PID.bin"
+    $script:BenchAdbFile = $remotePath
+    $writeOk = $false
+    $readOk = $false
+    $wmbs = ''
+    $rmbs = ''
+
+    try {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Invoke-AdbSh "dd if=/dev/zero of=$remotePath bs=1048576 count=$sizeMb 2>/dev/null" -TimeoutSec 900 | Out-Null
+        Invoke-AdbSh 'sync' -TimeoutSec 120 | Out-Null
+        $sw.Stop()
+        $wsecs = Format-Num ([Math]::Max($sw.Elapsed.TotalSeconds, 0.001)) '0.000'
+        $exists = Invoke-AdbSh "test -f $remotePath && echo yes" -TimeoutSec 30
+        if ($exists -match 'yes') {
+            $writeOk = $true
+            $wmbs = [Math]::Round(($sizeMb * 1048576.0 / 1000000.0) / ($sw.Elapsed.TotalSeconds), 0).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+            Add-Row 'Write Speed' "$wmbs MB/s ($wsecs s, dd + sync)"
+        }
+        else {
+            Add-Row 'Write Speed' 'Failed (could not write temp file on /data/local/tmp)'
+        }
+
+        if ($writeOk) {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Invoke-AdbSh "dd if=$remotePath of=/dev/null bs=1048576 count=$sizeMb 2>/dev/null" -TimeoutSec 900 | Out-Null
+            $sw.Stop()
+            $rsecs = Format-Num ([Math]::Max($sw.Elapsed.TotalSeconds, 0.001)) '0.000'
+            $rmbs = [Math]::Round(($sizeMb * 1048576.0 / 1000000.0) / ($sw.Elapsed.TotalSeconds), 0).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+            $readOk = $true
+            Add-Row 'Read Speed' "$rmbs MB/s ($rsecs s, dd read; may include page cache)"
+        }
+        else {
+            Add-Row 'Read Speed' 'Skipped (write failed)'
+        }
+    }
+    finally {
+        Remove-BenchAdbFile
+    }
+
+    if ($writeOk -and $readOk -and ($wmbs -match '^\d+$') -and ($rmbs -match '^\d+$')) {
+        $metric = [int][Math]::Round([Math]::Sqrt([double]$rmbs * [double]$wmbs))
+        $score = Get-ScoreFromMetric $metric $script:StorageScoreFloor $script:StorageScoreCap
+        $script:BenchStorageMetric = "$metric"
+        $script:BenchStorageScore = "$score"
+        Add-Row 'Storage Metric' "$metric MB/s (geometric mean of read/write)"
+        Add-Row 'Storage Score' (Get-ScoreText $score)
+    }
+    else {
+        Add-Row 'Storage Score' 'N/A (write or read pass failed)'
+        $script:BenchStorageScore = ''
+        $script:BenchStorageMetric = ''
+    }
+
+    Add-Row 'I/O Mode' 'dd in /data/local/tmp; temp file deleted after test'
+    Add-Note 'Android shell dd has no direct-I/O flag here; page cache may inflate read speed, so write speed is usually the more reliable number.'
+    Add-Note "Run 'dw --deep' for storage capacity, encryption and disk-free details."
+}
+
+function Invoke-RamTest {
+    Add-Section 'RAM Test'
+
+    $memTotal = 0
+    $memAvail = 0
+    $swapTotal = 0
+    $swapFree = 0
+    foreach ($l in (Get-Lines $script:Meminfo)) {
+        $t = $l.Trim()
+        if ($t -match '^MemTotal:\s+(\d+)\s+kB') { $memTotal = [int64]$Matches[1] }
+        if ($t -match '^MemAvailable:\s+(\d+)\s+kB') { $memAvail = [int64]$Matches[1] }
+        if ($t -match '^SwapTotal:\s+(\d+)\s+kB') { $swapTotal = [int64]$Matches[1] }
+        if ($t -match '^SwapFree:\s+(\d+)\s+kB') { $swapFree = [int64]$Matches[1] }
+    }
+    if ($memAvail -eq 0) {
+        foreach ($l in (Get-Lines $script:Meminfo)) {
+            $t = $l.Trim()
+            if ($t -match '^MemFree:\s+(\d+)\s+kB') { $memAvail = [int64]$Matches[1] }
+        }
+    }
+    $memText = 'N/A'
+    if ($memTotal -gt 0) {
+        if ($memAvail -gt 0) {
+            $memText = "$(Format-Num ($memTotal / 1048576.0)) GB total, $(Format-Num ($memAvail / 1048576.0)) GB available ($(Format-Num ($memAvail / $memTotal * 100) '0')%)"
+        }
+        else {
+            $memText = "$(Format-Num ($memTotal / 1048576.0)) GB total"
+        }
+    }
+    $availText = if ($memAvail -gt 0) { "$(Format-Num ($memAvail / 1048576.0)) GB" } else { 'N/A' }
+    $swapText = 'N/A'
+    if ($swapTotal -gt 0 -and $swapFree -ge 0) {
+        $swapText = "$(Format-Num (($swapTotal - $swapFree) / 1024.0) '0') MB used of $(Format-Num ($swapTotal / 1024.0) '0') MB ($(Format-Num ($swapFree / $swapTotal * 100) '0')% free)"
+    }
+
+    Add-Row 'Total RAM' $memText
+    Add-Row 'Memory Available' $availText
+    Add-Row 'Swap / ZRAM' $swapText
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try { Invoke-AdbSh 'dd if=/dev/zero of=/dev/null bs=1048576 count=512 2>/dev/null' -TimeoutSec 180 | Out-Null } catch { }
+    $sw.Stop()
+    $sec = [Math]::Max($sw.Elapsed.TotalSeconds, 0.0005)
+    $metric = [int][Math]::Round((512.0 * 1048576.0 / 1000000.0) / $sec)
+    if ($metric -gt 0) {
+        Add-Row 'Memory Copy Bandwidth' "$metric MB/s (512 MiB dd zero->null proxy, host-timed)"
+        Add-Row 'Integrity Pattern Check' 'Skipped (requires root or an on-device app; not installed per policy)'
+        $score = Get-ScoreFromMetric $metric $script:RamScoreFloor $script:RamScoreCap
+        $script:BenchRamMetric = "$metric"
+        $script:BenchRamScore = "$score"
+        Add-Row 'RAM Metric' "$metric MB/s (copy bandwidth proxy)"
+        Add-Row 'RAM Score' (Get-ScoreText $score)
+    }
+    else {
+        Add-Row 'Memory Copy Bandwidth' 'Failed'
+        Add-Row 'Integrity Pattern Check' 'Skipped'
+        $script:BenchRamScore = ''
+        $script:BenchRamMetric = ''
+    }
+    Add-Note 'RAM integrity/memory-retention testing needs root or a sideloaded app; skipped without installing anything.'
+    Add-Note "Use 'dw --deep' for RAM total, available memory and storage; restart apps if available RAM stays very low."
+}
+
+function Invoke-CpuStressTest {
+    Add-Section 'CPU Stress Test'
+
+    $cores = Get-AndroidCpuCores
+    $algo = ''
+    $preMbs = ''
+    $preOut = ''
+    foreach ($cand in @('sha256sum', 'md5sum', 'cksum')) {
+        $preOut = Invoke-AndroidHashBench $cand $cores 64
+        $parts = $preOut -split '\|'
+        if ($parts.Count -ge 1 -and $parts[0] -match '^\d+$' -and [int]$parts[0] -gt 0) {
+            $algo = $cand
+            $preMbs = $parts[0]
+            break
+        }
+    }
+
+    if (-not $algo) {
+        Add-Row 'Status' 'Skipped: could not run a CPU hash benchmark (sha256sum/md5sum/cksum unavailable)'
+        Add-Note 'CPU benchmark uses Android shell built-ins only; no app installed.'
+        $script:BenchCpuScore = ''
+        $script:BenchCpuMetric = ''
+        return
+    }
+
+    $tempBefore = Get-Kv $script:DumpsysBattery 'temperature'
+    $tempBeforeC = 'N/A'
+    if ($tempBefore -match '^-?\d+$') { $tempBeforeC = Format-Num ([double]$tempBefore / 10.0) '0.0' }
+
+    $stressCmd = 'pids=""; i=0; while [ $i -lt ' + $cores + ' ]; do (while :; do :; done) & pids="$pids $!"; i=$((i+1)); done; sleep ' + $script:StressSeconds + '; kill $pids 2>/dev/null; wait 2>/dev/null'
+    try { Invoke-AdbSh $stressCmd -TimeoutSec ($script:StressSeconds + 60) | Out-Null } catch { }
+
+    $postBatt = Invoke-AdbShell @('dumpsys', 'battery')
+    $tempAfter = Get-Kv $postBatt 'temperature'
+    $tempAfterC = 'N/A'
+    if ($tempAfter -match '^-?\d+$') { $tempAfterC = Format-Num ([double]$tempAfter / 10.0) '0.0' }
+
+    $postOut = Invoke-AndroidHashBench $algo $cores 64
+    $postParts = $postOut -split '\|'
+    $postMbs = if ($postParts.Count -ge 1 -and $postParts[0] -match '^\d+$') { $postParts[0] } else { $preMbs }
+    if ([int]$postMbs -le 0) { $postMbs = $preMbs }
+
+    Add-Row 'CPU Cores Used' "$cores"
+    Add-Row 'Stress Duration' "$($script:StressSeconds) s all-core busy loops"
+    Add-Row 'CPU Hash Benchmark' "$($algo.ToUpperInvariant()) across $cores cores ($cores x 64 MiB streaming)"
+    Add-Row 'Throughput' "$preMbs MB/s hashed (total across $cores cores)"
+    Add-Row 'Before / After Stress' "$preMbs / $postMbs MB/s"
+    $stability = 'N/A'
+    if ($preMbs -match '^\d+$' -and [int]$preMbs -gt 0 -and $postMbs -match '^\d+$') {
+        $pct = [int][Math]::Round([double]$postMbs / [double]$preMbs * 100)
+        if ($pct -lt 80) { $stability = "Throttled (after/before $pct%)" }
+        elseif ($pct -lt 90) { $stability = "Slight drop (after/before $pct%)" }
+        else { $stability = "Stable (after/before $pct%)" }
+    }
+    Add-Row 'Thermal Stability' $stability
+    Add-Row 'Battery Temp Before/After' "$tempBeforeC C -> $tempAfterC C"
+
+    $score = Get-ScoreFromMetric ([double]$preMbs) $script:CpuScoreFloor $script:CpuScoreCap
+    $script:BenchCpuMetric = "$preMbs"
+    $script:BenchCpuScore = "$score"
+    Add-Row 'CPU Metric' "$preMbs MB/s hashed (total all-core)"
+    Add-Row 'CPU Score' (Get-ScoreText $score)
+    Add-Row 'GPU Stress Test' 'Skipped (no on-device app/root required; GPU not tested)'
+    Add-Note "CPU stress spawns one busy loop per core for $($script:StressSeconds)s, then re-runs the hash benchmark to detect throttling."
+    Add-Note 'Battery temperature is a proxy; SoC thermal zones are generally not readable via ADB without root.'
+}
+
+function Invoke-BenchmarkSuite {
+    if ($script:DoStorageTest) { Invoke-StorageTest }
+    if ($script:DoRamTest) { Invoke-RamTest }
+    if ($script:DoCpuTest) { Invoke-CpuStressTest }
+    Remove-BenchAdbFile
+}
+
+function Build-BenchmarkSummary {
+    Add-Section 'Scorecard'
+
+    $haveAll = $true
+    if ($script:BenchStorageScore) { Add-Row 'Storage Score' (Get-ScoreText ([int]$script:BenchStorageScore)) }
+    else { Add-Row 'Storage Score' 'Not run'; $haveAll = $false }
+    if ($script:BenchRamScore) { Add-Row 'RAM Score' (Get-ScoreText ([int]$script:BenchRamScore)) }
+    else { Add-Row 'RAM Score' 'Not run'; $haveAll = $false }
+    if ($script:BenchCpuScore) { Add-Row 'CPU Score' (Get-ScoreText ([int]$script:BenchCpuScore)) }
+    else { Add-Row 'CPU Score' 'Not run'; $haveAll = $false }
+
+    if ($haveAll) {
+        $v = 0.40 * [double]$script:BenchStorageScore + 0.25 * [double]$script:BenchRamScore + 0.35 * [double]$script:BenchCpuScore
+        if ($v -lt 0) { $v = 0 }
+        if ($v -gt 100) { $v = 100 }
+        $overall = [int][Math]::Round($v)
+        $script:BenchOverallScore = "$overall"
+        $script:Verdict = "$(Get-ScoreLabel $overall) ($overall/100)"
+        Add-Row 'Overall Device Score' (Get-ScoreText $overall)
+    }
+    else {
+        $script:BenchOverallScore = ''
+        $single = ''
+        if ($script:BenchStorageScore) { $single = $script:BenchStorageScore }
+        elseif ($script:BenchRamScore) { $single = $script:BenchRamScore }
+        elseif ($script:BenchCpuScore) { $single = $script:BenchCpuScore }
+        if ($single) { $script:Verdict = "$(Get-ScoreLabel ([int]$single)) ($single/100 test score)" }
+        else { $script:Verdict = 'Tests Skipped' }
+        Add-Row 'Overall Device Score' 'Not calculated (run -Benchmark to run all three tests)'
+    }
+
+    $mfr = Get-Prop 'ro.product.manufacturer'
+    $mdl = Get-Prop 'ro.product.model'
+    if (-not $mfr) { $mfr = 'Unknown' }
+    Add-Row 'Device' "$mfr $mdl"
+    Add-Row 'GPU Stress Test' 'Skipped (not included; no app/root install required)'
+    Add-Row 'Score Scale' '85-100 Excellent | 70-84 Very Good | 55-69 Good | 40-54 Average | 25-39 Below Average | 0-24 Bad'
+    Add-Row 'Reference Scores' 'MacBook Air M2 (8 GB): 57 (Good) | Samsung Galaxy S20 5G (Android 16): 42 (Average)'
+    Add-Note 'The score is a relative index calibrated against the reference devices; compare devices using the same flags/tool.'
+    Add-Note 'Additional checks that help: dw --deep for bootloader, patch age, storage, battery health and sensors; run benchmark while charging to spot thermal throttling.'
+}
+
+# ---------------------------------------------------------------------------
 # Rendering: text
 # ---------------------------------------------------------------------------
 function Build-Text {
@@ -1371,7 +1754,13 @@ function Build-Text {
     $bar = '=' * 80
     $thin = '-' * 80
     $mode = 'Full audit'
-    if ($Deep) { $mode += ' + Deep' }
+    if ($script:BenchMode) {
+        $mode = 'Benchmark tests:'
+        if ($script:DoStorageTest) { $mode += ' storage' }
+        if ($script:DoRamTest) { $mode += ' ram' }
+        if ($script:DoCpuTest) { $mode += ' cpu' }
+    }
+    elseif ($Deep) { $mode += ' + Deep' }
     if ($Redact) { $mode += ' + Redacted' }
     $devLabel = $script:Serial
     if ($Redact) { $devLabel = Protect-Line $script:Serial }
@@ -1518,7 +1907,13 @@ function ConvertTo-HtmlText {
 
 function Build-Html {
     $mode = 'Full audit'
-    if ($Deep) { $mode += ' + Deep' }
+    if ($script:BenchMode) {
+        $mode = 'Benchmark tests:'
+        if ($script:DoStorageTest) { $mode += ' storage' }
+        if ($script:DoRamTest) { $mode += ' ram' }
+        if ($script:DoCpuTest) { $mode += ' cpu' }
+    }
+    elseif ($Deep) { $mode += ' + Deep' }
     if ($Redact) { $mode += ' + Redacted' }
     $devLabel = $script:Serial
     if ($Redact) { $devLabel = Protect-Line $script:Serial }
@@ -1580,7 +1975,7 @@ function Build-Html {
         [void]$sb.AppendLine('</section>')
     }
 
-    [void]$sb.AppendLine("<footer>Generated by $($script:AppName) v$($script:AppVersion) - read-only ADB audit; no device changes; no telemetry.</footer>")
+    [void]$sb.AppendLine("<footer>Generated by $($script:AppName) v$($script:AppVersion) - no device changes; no network requests; no telemetry.</footer>")
     [void]$sb.AppendLine('</div>')
     [void]$sb.AppendLine('</body>')
     [void]$sb.AppendLine('</html>')
@@ -1640,7 +2035,42 @@ function Write-Outputs {
 if ($Help) { Show-Usage; exit 0 }
 if ($Version) { Write-Output "$($script:AppName) $($script:AppVersion)"; exit 0 }
 
+if ($StorageTest -or $RamTest -or $StressTest -or $Benchmark) {
+    $script:BenchMode = $true
+    if ($Benchmark) {
+        $script:DoStorageTest = $true
+        $script:DoRamTest = $true
+        $script:DoCpuTest = $true
+    }
+    else {
+        $script:DoStorageTest = [bool]$StorageTest
+        $script:DoRamTest = [bool]$RamTest
+        $script:DoCpuTest = [bool]$StressTest
+    }
+    $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
+    if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
+        Fail '-StorageSize must be between 64 MiB and 16384 MiB'
+    }
+    $script:StressSeconds = $StressSeconds
+}
+
 Find-Adb
+if ($script:BenchMode) {
+    Detect-Device
+    try {
+        Collect-DeviceData
+        Invoke-BenchmarkSuite
+        Build-BenchmarkSummary
+        Apply-Redaction
+        [Console]::Write((Build-Text $script:ColorOn))
+        Write-Outputs
+    }
+    finally {
+        Remove-BenchAdbFile
+    }
+    exit 0
+}
+
 Detect-Device
 Collect-DeviceData
 

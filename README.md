@@ -37,6 +37,10 @@ dw --deep                  # deeper check (non-redacted, real identifiers)
 dw --deep --redact         # deeper check, identifiers masked
 dw --output ~/Desktop/android-report           # non-redacted reports
 dw --redact --output ~/Desktop/android-report  # redacted reports
+dw --storage-test          # 2 GiB temp-file storage speed test + score
+dw --ram-test              # RAM check (capacity/pressure/bandwidth) + score
+dw --stress-test           # 30s all-core CPU stress test + score
+dw --benchmark             # storage + RAM + CPU tests + overall device score
 ```
 
 Or run directly without installing: `./droidwild.zsh` with the same options.
@@ -49,6 +53,10 @@ dw
 dw -Deep
 dw -Deep -Redact
 dw -OutputDir C:\Reports
+dw -StorageTest
+dw -RamTest
+dw -StressTest
+dw -Benchmark
 ```
 
 Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep -Redact` (or `dw.cmd` next to the script).
@@ -63,6 +71,12 @@ Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep
 | `--redact` | Masks serial, Android ID, device name, hostname, Wi-Fi/Bluetooth MACs, IPv4 addresses, SSID and UUIDs. |
 | `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-S20_20261215-200147.log`; uses the phone's Device Name setting, sanitized for filenames; `REDACTED` when `--redact` is set). |
 | `-s ID`, `--serial ID` | Use a specific device serial instead of the first connected authorized device. |
+| `--storage-test` | Test-only mode: 2 GiB temp-file storage speed test (write+sync, read) with storage score. |
+| `--storage-size SIZE` | Storage test size: `2G` (default), `2048M` or `2048` (64-16384 MiB). |
+| `--ram-test` | Test-only mode: RAM capacity/available/swap, memory copy bandwidth proxy and RAM score. |
+| `--stress-test` | Test-only mode: all-core CPU stress test + hash throughput before/after + CPU score. |
+| `--stress-seconds N` | Stress duration in seconds (5-600, default 30). |
+| `--benchmark` | Runs storage + RAM + CPU tests and reports an overall device score. |
 | `--no-color` / `--color` | Disable or force ANSI colors (also honors `NO_COLOR`). |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show version. |
@@ -75,6 +89,10 @@ Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep
 | `-Redact` | Same as `--redact`. |
 | `-OutputDir DIR` | Same as `--output DIR`. |
 | `-Serial ID` | Same as `--serial ID`. |
+| `-StorageTest` / `-StorageSize SIZE` | Same as `--storage-test` / `--storage-size`. |
+| `-RamTest` | Same as `--ram-test`. |
+| `-StressTest` / `-StressSeconds N` | Same as `--stress-test` / `--stress-seconds`. |
+| `-Benchmark` | Same as `--benchmark`. |
 | `-NoColor` / `-Color` | Disable or force ANSI colors (also honors `NO_COLOR`). |
 | `-Help` / `-Version` | Help / version. |
 
@@ -95,9 +113,27 @@ Both scripts accept `DROIDWILD_ADB` env var to point at a custom `adb` binary, a
 
 Typical first-time setup on the phone: enable Developer options (tap Build number 7 times), enable USB debugging, plug into computer, unlock phone and tap **Allow** on the RSA fingerprint prompt. If no prompt appears: `adb kill-server; adb start-server`.
 
+## Benchmark tests & score scale
+
+Benchmark flags run **only** the requested tests (not the full audit); reports can still be exported with `--output` / `-OutputDir` using the same device-name + date filenames. GPU stress is intentionally **not** included (no app/root install required). Android shell has no direct-I/O dd flag here, so read speed may benefit from page cache; write speed is the more reliable storage number.
+
+| Score | Rating |
+|---|---|
+| 85-100 | Excellent |
+| 70-84 | Very Good |
+| 55-69 | Good |
+| 40-54 | Average |
+| 25-39 | Below Average |
+| 0-24 | Bad |
+
+**Reference scores:** MacBook Air M2 (8 GB, macOS 27.2.1): **57 (Good)** · Samsung Galaxy S20 5G (Android 16): **42 (Average)**. Scores are a relative performance index calibrated against those reference devices; compare devices using the same flags/tool.
+
+Other useful checks to learn more about hardware condition: `dw --deep` (bootloader/Verified Boot, patch age, encryption, Play Services, battery health/wear, sensors, app list), run benchmarks while charging to spot thermal throttling, and check battery temperature rise during `--stress-test`.
+
 ## What is read-only / privacy
 
-- **Read-only commands only.** droidwild never runs install, push, pull, shell writes, settings changes, reboots or wipes.
+- **Audit mode is read-only.** droidwild never runs install, push, pull, settings changes, reboots or wipes.
+- **Benchmark modes are opt-in:** `--storage-test` / `--benchmark` temporarily write a test file in `/data/local/tmp` (default 2 GiB) and delete it on exit/interrupt; `--stress-test` runs CPU busy loops for the chosen duration (heats the device); RAM integrity testing and GPU stress are skipped without root/app installation.
 - **No personal files or messages are read.** Only system properties, `dumpsys` service state, package lists, storage stats and `/proc` counters.
 - **No network requests** are made by droidwild itself; ADB communicates with the connected device over USB or your local network if you set up wireless ADB.
 - **Sensitive IDs not queried:** IMEI/MEID, phone number, Google account, SMS/call logs, contacts, app data. Android restricts IMEI to privileged/system apps anyway.
@@ -127,6 +163,7 @@ Typical first-time setup on the phone: enable Developer options (tap Build numbe
 - Verified offline with the mock ADB fixture on macOS (zsh and PowerShell 7.7.1): full, deep, redacted runs, ASCII checks, JSON/CSV/HTML validation and zero redaction leaks.
 - **Verified live on a connected Samsung device** (Android 16, API 36, reported model SM-S918B, 8-core SM8250, 4000 mAh design battery): full `dw --deep` run completed, reports exported (`.log/.json/.html/.csv`), and `--redact` leak checks passed (serial, Android ID, device name, SSID, Wi-Fi/Bluetooth MACs, IPs masked).
 - OEM ROMs vary; fields that an OEM build does not expose to shell users show `N/A` rather than guessed values.
+- Benchmark modes verified with the mock ADB fixture (zsh + PowerShell): storage temp-file cleanup, RAM bandwidth proxy, CPU stress/throttling path, scorecard and redacted exports; live Samsung benchmark calibration/verification is pending reconnecting the phone.
 
 ## Credits
 

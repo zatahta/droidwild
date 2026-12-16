@@ -9,7 +9,7 @@
 
 emulate -L zsh
 
-VERSION="1.0.1"
+VERSION="1.1.0"
 APP_NAME="droidwild"
 
 # ---------------------------------------------------------------------------
@@ -17,6 +17,12 @@ APP_NAME="droidwild"
 # ---------------------------------------------------------------------------
 REDACT=0
 DEEP=0
+BENCH_MODE=0
+DO_STORAGE_TEST=0
+DO_RAM_TEST=0
+DO_CPU_TEST=0
+STORAGE_TEST_MB=2048
+STRESS_SECONDS=30
 OUTDIR=""
 SERIAL=""
 COLOR_MODE="auto"
@@ -74,6 +80,22 @@ SUMMARY_ISSUES=0
 SUMMARY_WARNINGS=0
 SUMMARY_FINDINGS=()
 DEVICE_NOTE=""
+BENCH_ADB_FILE=""
+BENCH_STORAGE_SCORE=""
+BENCH_RAM_SCORE=""
+BENCH_CPU_SCORE=""
+BENCH_OVERALL_SCORE=""
+BENCH_STORAGE_METRIC=""
+BENCH_RAM_METRIC=""
+BENCH_CPU_METRIC=""
+
+# Benchmark score scale (shared across gowild / macwild / droidwild)
+STORAGE_SCORE_FLOOR=50
+STORAGE_SCORE_CAP=50000
+RAM_SCORE_FLOOR=500
+RAM_SCORE_CAP=200000
+CPU_SCORE_FLOOR=100
+CPU_SCORE_CAP=100000
 
 # ---------------------------------------------------------------------------
 # Basic helpers
@@ -226,6 +248,12 @@ Options:
   -o, --output DIR    Write reports to DIR: .log, .json, .html and .csv.
   -s, --serial ID     Use a specific device serial (default: first connected
                       authorized device).
+  --storage-test      Run ONLY a 2 GiB temp-file storage speed test (default size).
+  --storage-size SIZE Storage test size: e.g. 2G (default), 2048M or 2048.
+  --ram-test          Run ONLY the RAM check (capacity/pressure/bandwidth).
+  --stress-test       Run ONLY the CPU stress test (all cores) with a score.
+  --stress-seconds N  Stress-test duration in seconds (5-600, default 30).
+  --benchmark         Run storage + RAM + CPU tests and compute overall score.
   --no-color          Disable ANSI colors (also honors NO_COLOR).
   --color             Force ANSI colors even when not writing to a TTY.
   -h, --help          Show this help and exit.
@@ -273,6 +301,40 @@ parse_args() {
         SERIAL="${1#*=}"
         [[ -n "$SERIAL" ]] || die "--serial requires a device serial"
         ;;
+      --storage-test)
+        DO_STORAGE_TEST=1
+        BENCH_MODE=1
+        ;;
+      --ram-test)
+        DO_RAM_TEST=1
+        BENCH_MODE=1
+        ;;
+      --stress-test)
+        DO_CPU_TEST=1
+        BENCH_MODE=1
+        ;;
+      --benchmark|--all-tests)
+        DO_STORAGE_TEST=1
+        DO_RAM_TEST=1
+        DO_CPU_TEST=1
+        BENCH_MODE=1
+        ;;
+      --storage-size)
+        shift
+        [[ -n "${1:-}" ]] || die "--storage-size requires a size (e.g. 2G, 2048M)"
+        STORAGE_TEST_MB="$1"
+        ;;
+      --storage-size=*)
+        STORAGE_TEST_MB="${1#*=}"
+        ;;
+      --stress-seconds)
+        shift
+        [[ -n "${1:-}" ]] || die "--stress-seconds requires seconds (5-600)"
+        STRESS_SECONDS="$1"
+        ;;
+      --stress-seconds=*)
+        STRESS_SECONDS="${1#*=}"
+        ;;
       --no-color) COLOR_MODE="never" ;;
       --color) COLOR_MODE="always" ;;
       -h|--help) usage; exit 0 ;;
@@ -284,6 +346,16 @@ parse_args() {
     shift
   done
   (( $# )) && die "unexpected argument: $1 (try --help)"
+
+  case "$STORAGE_TEST_MB" in
+    *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}" ;;
+    *[Mm]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Mm]}" ;;
+  esac
+  [[ "$STORAGE_TEST_MB" == <-> ]] || die "--storage-size must look like 2G, 2048M or 2048 (MiB)"
+  (( STORAGE_TEST_MB >= 64 && STORAGE_TEST_MB <= 16384 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
+
+  [[ "$STRESS_SECONDS" == <-> ]] || die "--stress-seconds must be an integer between 5 and 600"
+  (( STRESS_SECONDS >= 5 && STRESS_SECONDS <= 600 )) || die "--stress-seconds must be between 5 and 600"
 }
 
 find_adb() {
@@ -322,8 +394,9 @@ Or set DROIDWILD_ADB=/path/to/adb and try again."
   fi
 }
 
-adb_capture() {
-  local timeout="${DROIDWILD_TIMEOUT:-20}"
+adb_capture_to() {
+  local timeout="$1"
+  shift
   local out
   if have perl; then
     out="$(perl -e 'alarm shift; exec @ARGV' "$timeout" "$ADB" "$@" 2>/dev/null)"
@@ -331,6 +404,17 @@ adb_capture() {
     out="$("$ADB" "$@" 2>/dev/null)"
   fi
   printf '%s' "$out" | tr -d '\r'
+}
+
+adb_capture() {
+  adb_capture_to "${DROIDWILD_TIMEOUT:-20}" "$@"
+}
+
+cleanup() {
+  if [[ -n "${BENCH_ADB_FILE:-}" ]]; then
+    adb_capture_to 30 -s "$SERIAL" shell "rm -f $BENCH_ADB_FILE" >/dev/null 2>&1 || true
+    BENCH_ADB_FILE=""
+  fi
 }
 
 adb_shell() {
@@ -1270,7 +1354,14 @@ _build_text() {
   local thin="--------------------------------------------------------------------------------"
   local mode="Full audit"
   local dev_label="$SERIAL"
-  (( DEEP )) && mode+=" + Deep"
+  if (( BENCH_MODE )); then
+    mode="Benchmark tests:"
+    (( DO_STORAGE_TEST )) && mode+=" storage"
+    (( DO_RAM_TEST )) && mode+=" ram"
+    (( DO_CPU_TEST )) && mode+=" cpu"
+  else
+    (( DEEP )) && mode+=" + Deep"
+  fi
   (( REDACT )) && mode+=" + Redacted"
   (( REDACT )) && dev_label="$(redact_line "$SERIAL")"
 
@@ -1328,7 +1419,7 @@ _build_text() {
     done
   done
 
-  printf '\n%s\n' "${dim}Generated by ${APP_NAME} v${VERSION} - read-only ADB audit; no device changes; no telemetry.${reset}"
+  printf '\n%s\n' "${dim}Generated by ${APP_NAME} v${VERSION} - no device changes; no network requests; no telemetry.${reset}"
   printf '%s\n' "${dim}${bar}${reset}"
 }
 
@@ -1415,7 +1506,14 @@ html_escape() {
 _build_html() {
   local mode="Full audit"
   local dev_label="$SERIAL"
-  (( DEEP )) && mode+=" + Deep"
+  if (( BENCH_MODE )); then
+    mode="Benchmark tests:"
+    (( DO_STORAGE_TEST )) && mode+=" storage"
+    (( DO_RAM_TEST )) && mode+=" ram"
+    (( DO_CPU_TEST )) && mode+=" cpu"
+  else
+    (( DEEP )) && mode+=" + Deep"
+  fi
   (( REDACT )) && mode+=" + Redacted"
   (( REDACT )) && dev_label="$(redact_line "$SERIAL")"
 
@@ -1483,11 +1581,350 @@ EOF
   done
 
   cat <<EOF
-<footer>Generated by ${APP_NAME} v${VERSION} - read-only ADB audit; no device changes; no telemetry.</footer>
+<footer>Generated by ${APP_NAME} v${VERSION} - no device changes; no network requests; no telemetry.</footer>
 </div>
 </body>
 </html>
 EOF
+}
+
+# ---------------------------------------------------------------------------
+# Benchmark / test suite (--storage-test, --ram-test, --stress-test, --benchmark)
+# ---------------------------------------------------------------------------
+bench_time_sec() {
+  perl -MTime::HiRes=time -e 'printf "%.3f", time()' 2>/dev/null || date +%s
+}
+
+score_from_metric() {
+  local metric="$1" floor="$2" cap="$3"
+  awk -v m="$metric" -v f="$floor" -v c="$cap" 'BEGIN {
+    if (m <= 0 || f <= 0 || c <= f) { print 0; exit }
+    s = 100.0 * log(m / f) / log(c / f);
+    if (s < 0) s = 0;
+    if (s > 100) s = 100;
+    printf "%.0f", s;
+  }'
+}
+
+score_label() {
+  local n="${1%%.*}"
+  [[ "$n" == <-> ]] || n=0
+  if (( n >= 85 )); then print -r -- "Excellent"
+  elif (( n >= 70 )); then print -r -- "Very Good"
+  elif (( n >= 55 )); then print -r -- "Good"
+  elif (( n >= 40 )); then print -r -- "Average"
+  elif (( n >= 25 )); then print -r -- "Below Average"
+  else print -r -- "Bad"; fi
+}
+
+score_text() {
+  local score="$1"
+  print -r -- "${score} / 100 ($(score_label "$score"))"
+}
+
+android_cpu_cores() {
+  local n=0
+  if [[ -n "$CPU_PRESENT" ]]; then
+    n="$(printf '%s\n' "$CPU_PRESENT" | grep -c '^cpu[0-9][0-9]*$')"
+  fi
+  if [[ -z "$n" || "$n" == "0" ]]; then
+    n="$(printf '%s\n' "$CPUINFO" | grep -cE '^processor[[:space:]]*:')"
+  fi
+  if [[ -z "$n" || "$n" == "0" ]]; then
+    n=1
+  fi
+  print -r -- "$n"
+}
+
+run_storage_test() {
+  section "Storage Speed Test"
+
+  local size_mb="$STORAGE_TEST_MB"
+  local df_line total_k avail_k need_k
+  df_line="$(printf '%s\n' "$DF_DATA" | awk 'NF >= 5 { line=$0 } END { print line }')"
+  avail_k="$(printf '%s\n' "$df_line" | awk '{ print $(NF-2) }')"
+  [[ "$avail_k" == <-> ]] || avail_k=0
+  need_k=$(( size_mb * 1024 + 524288 ))
+
+  row "Test Size" "${size_mb} MiB ($(awk -v m="$size_mb" 'BEGIN { printf "%.1f", m/1024 }') GiB)"
+  row "Target" "/data/local/tmp"
+
+  if (( avail_k < need_k )); then
+    row "Status" "Skipped: not enough free space on /data (need $((need_k / 1024)) MiB free, have $((avail_k / 1024)) MiB)"
+    note "No temporary file was created on the phone."
+    BENCH_STORAGE_SCORE=""
+    BENCH_STORAGE_METRIC=""
+    return
+  fi
+
+  local remote_path="/data/local/tmp/droidwild-storage-test-$$.bin"
+  BENCH_ADB_FILE="$remote_path"
+  local t0 t1 wsecs wmbs rsecs rmbs exists
+  local write_ok=0 read_ok=0
+
+  t0="$(bench_time_sec)"
+  adb_capture_to 900 -s "$SERIAL" shell "dd if=/dev/zero of=$remote_path bs=1048576 count=$size_mb 2>/dev/null" >/dev/null 2>&1
+  adb_capture_to 120 -s "$SERIAL" shell "sync" >/dev/null 2>&1
+  t1="$(bench_time_sec)"
+  wsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
+  exists="$(adb_capture_to 30 -s "$SERIAL" shell "test -f $remote_path && echo yes")"
+  if [[ "$exists" == *yes* ]]; then
+    write_ok=1
+    wmbs="$(awk -v mb="$size_mb" -v s="$wsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
+    row "Write Speed" "${wmbs} MB/s (${wsecs} s, dd + sync)"
+  else
+    row "Write Speed" "Failed (could not write temp file on /data/local/tmp)"
+  fi
+
+  if (( write_ok )); then
+    t0="$(bench_time_sec)"
+    adb_capture_to 900 -s "$SERIAL" shell "dd if=$remote_path of=/dev/null bs=1048576 count=$size_mb 2>/dev/null" >/dev/null 2>&1
+    t1="$(bench_time_sec)"
+    rsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
+    rmbs="$(awk -v mb="$size_mb" -v s="$rsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
+    read_ok=1
+    row "Read Speed" "${rmbs} MB/s (${rsecs} s, dd read; may include page cache)"
+  else
+    row "Read Speed" "Skipped (write failed)"
+  fi
+
+  adb_capture_to 30 -s "$SERIAL" shell "rm -f $remote_path" >/dev/null 2>&1 || true
+  BENCH_ADB_FILE=""
+
+  if (( write_ok && read_ok )) && [[ "$wmbs" == <-> && "$rmbs" == <-> && "$wmbs" -gt 0 && "$rmbs" -gt 0 ]]; then
+    local metric score
+    metric="$(awk -v r="$rmbs" -v w="$wmbs" 'BEGIN { printf "%.0f", sqrt(r * w) }')"
+    score="$(score_from_metric "$metric" "$STORAGE_SCORE_FLOOR" "$STORAGE_SCORE_CAP")"
+    BENCH_STORAGE_METRIC="$metric"
+    BENCH_STORAGE_SCORE="$score"
+    row "Storage Metric" "${metric} MB/s (geometric mean of read/write)"
+    row "Storage Score" "$(score_text "$score")"
+  else
+    row "Storage Score" "N/A (write or read pass failed)"
+    BENCH_STORAGE_SCORE=""
+    BENCH_STORAGE_METRIC=""
+  fi
+
+  row "I/O Mode" "dd in /data/local/tmp; temp file deleted after test"
+  note "Android shell dd has no direct-I/O flag here; page cache may inflate read speed, so write speed is usually the more reliable number."
+  note "Run 'dw --deep' for storage capacity, encryption and disk-free details."
+}
+
+run_ram_test() {
+  section "RAM Test"
+
+  local mem_total_kb mem_avail_kb swap_total_kb swap_free_kb
+  mem_total_kb="$(printf '%s\n' "$MEMINFO" | awk '/^MemTotal:/ { print $2; exit }')"
+  mem_avail_kb="$(printf '%s\n' "$MEMINFO" | awk '/^MemAvailable:/ { print $2; exit }')"
+  if [[ -z "$mem_avail_kb" ]]; then
+    mem_avail_kb="$(printf '%s\n' "$MEMINFO" | awk '/^MemFree:/ { print $2; exit }')"
+  fi
+  swap_total_kb="$(printf '%s\n' "$MEMINFO" | awk '/^SwapTotal:/ { print $2; exit }')"
+  swap_free_kb="$(printf '%s\n' "$MEMINFO" | awk '/^SwapFree:/ { print $2; exit }')"
+
+  local mem_text="N/A" swap_text="N/A"
+  if [[ "$mem_total_kb" == <-> ]]; then
+    if [[ "$mem_avail_kb" == <-> && "$mem_total_kb" -gt 0 ]]; then
+      mem_text="$(awk -v t="$mem_total_kb" -v a="$mem_avail_kb" 'BEGIN { printf "%.1f GB total, %.1f GB available (%.0f%%)", t/1048576, a/1048576, a/t*100 }')"
+    else
+      mem_text="$(awk -v t="$mem_total_kb" 'BEGIN { printf "%.1f GB total", t/1048576 }')"
+    fi
+  fi
+  if [[ "$swap_total_kb" == <-> && "$swap_free_kb" == <-> && "$swap_total_kb" -gt 0 ]]; then
+    swap_text="$(awk -v t="$swap_total_kb" -v f="$swap_free_kb" 'BEGIN { printf "%.0f MB used of %.0f MB (%.0f%% free)", (t-f)/1024, t/1024, f/t*100 }')"
+  fi
+
+  row "Total RAM" "$mem_text"
+  row "Memory Available" "${mem_avail_kb:+$(awk -v a="$mem_avail_kb" 'BEGIN { printf "%.1f GB", a/1048576 }')}"
+  row "Swap / ZRAM" "$swap_text"
+
+  local t0 t1 secs metric=0
+  t0="$(bench_time_sec)"
+  adb_capture_to 180 -s "$SERIAL" shell "dd if=/dev/zero of=/dev/null bs=1048576 count=512 2>/dev/null" >/dev/null 2>&1
+  t1="$(bench_time_sec)"
+  secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0.0005) d=0.0005; printf "%.3f", d }')"
+  metric="$(awk -v s="$secs" 'BEGIN { printf "%.0f", (512.0 * 1048576.0 / 1000000.0) / s }')"
+
+  if [[ "$metric" == <-> && "$metric" -gt 0 ]]; then
+    row "Memory Copy Bandwidth" "${metric} MB/s (512 MiB dd zero->null proxy, host-timed)"
+    row "Integrity Pattern Check" "Skipped (requires root or an on-device app; not installed per policy)"
+    local score
+    score="$(score_from_metric "$metric" "$RAM_SCORE_FLOOR" "$RAM_SCORE_CAP")"
+    BENCH_RAM_METRIC="$metric"
+    BENCH_RAM_SCORE="$score"
+    row "RAM Metric" "${metric} MB/s (copy bandwidth proxy)"
+    row "RAM Score" "$(score_text "$score")"
+  else
+    row "Memory Copy Bandwidth" "Failed"
+    row "Integrity Pattern Check" "Skipped"
+    BENCH_RAM_METRIC=""
+    BENCH_RAM_SCORE=""
+  fi
+  note "RAM integrity/memory-retention testing needs root or a sideloaded app; skipped without installing anything."
+  note "Use 'dw --deep' for RAM total, available memory and storage; restart apps if available RAM stays very low."
+}
+
+android_hash_bench() {
+  local algo="$1" cores="$2" per_mb=64
+  local cmd="i=0; while [ \$i -lt $cores ]; do (dd if=/dev/zero bs=1048576 count=$per_mb 2>/dev/null | $algo > /dev/null) & i=\$((i+1)); done; wait"
+  local t0 t1 secs total_mb metric
+  t0="$(bench_time_sec)"
+  adb_capture_to 300 -s "$SERIAL" shell "$cmd" >/dev/null 2>&1
+  t1="$(bench_time_sec)"
+  secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; printf "%.3f", d }')"
+  total_mb=$(( cores * per_mb ))
+  metric="$(awk -v mb="$total_mb" -v s="$secs" 'BEGIN { if (s <= 0.02) { print 0; exit } printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
+  print -r -- "${metric}|${secs}|${algo}"
+}
+
+run_cpu_stress_test() {
+  section "CPU Stress Test"
+
+  local cores
+  cores="$(android_cpu_cores)"
+  local pre_out post_out pre_mbs pre_secs post_mbs post_secs algo=""
+  local candidate
+  for candidate in sha256sum md5sum cksum; do
+    pre_out="$(android_hash_bench "$candidate" "$cores")"
+    pre_mbs="${pre_out%%|*}"
+    if [[ "$pre_mbs" == <-> && "$pre_mbs" -gt 0 ]]; then
+      algo="$candidate"
+      pre_secs="$(printf '%s' "$pre_out" | cut -d'|' -f2)"
+      break
+    fi
+  done
+
+  if [[ -z "$algo" ]]; then
+    row "Status" "Skipped: could not run a CPU hash benchmark (sha256sum/md5sum/cksum unavailable)"
+    note "CPU benchmark uses Android shell built-ins only; no app installed."
+    BENCH_CPU_SCORE=""
+    BENCH_CPU_METRIC=""
+    return
+  fi
+
+  local temp_before temp_after temp_before_c="N/A" temp_after_c="N/A"
+  temp_before="$(kv_get "$DUMPSYS_BATTERY" "temperature")"
+  if [[ "$temp_before" == <-> || "$temp_before" == -* ]]; then
+    temp_before_c="$(awk -v t="$temp_before" 'BEGIN { printf "%.1f", t / 10 }')"
+  fi
+
+  local stress_cmd="pids=''; i=0; while [ \$i -lt $cores ]; do (while :; do :; done) & pids=\"\$pids \$!\"; i=\$((i+1)); done; sleep $STRESS_SECONDS; kill \$pids 2>/dev/null; wait 2>/dev/null"
+  adb_capture_to $(( STRESS_SECONDS + 60 )) -s "$SERIAL" shell "$stress_cmd" >/dev/null 2>&1 || true
+
+  local post_batt
+  post_batt="$(adb_shell dumpsys battery)"
+  temp_after="$(kv_get "$post_batt" "temperature")"
+  if [[ "$temp_after" == <-> || "$temp_after" == -* ]]; then
+    temp_after_c="$(awk -v t="$temp_after" 'BEGIN { printf "%.1f", t / 10 }')"
+  fi
+
+  post_out="$(android_hash_bench "$algo" "$cores")"
+  post_mbs="${post_out%%|*}"
+  post_secs="$(printf '%s' "$post_out" | cut -d'|' -f2)"
+  [[ "$post_mbs" == <-> && "$post_mbs" -gt 0 ]] || post_mbs="$pre_mbs"
+
+  row "CPU Cores Used" "$cores"
+  row "Stress Duration" "${STRESS_SECONDS} s all-core busy loops"
+  row "CPU Hash Benchmark" "$(printf '%s' "$algo" | tr '[:lower:]' '[:upper:]') across ${cores} cores (${cores} x 64 MiB streaming)"
+  row "Throughput" "${pre_mbs} MB/s hashed (total across ${cores} cores)"
+  row "Before / After Stress" "${pre_mbs} / ${post_mbs} MB/s"
+  local stability="N/A"
+  if [[ "$pre_mbs" == <-> && "$pre_mbs" -gt 0 && "$post_mbs" == <-> ]]; then
+    local pct
+    pct="$(awk -v a="$pre_mbs" -v b="$post_mbs" 'BEGIN { printf "%.0f", b / a * 100 }')"
+    if (( pct < 80 )); then
+      stability="Throttled (after/before ${pct}%)"
+    elif (( pct < 90 )); then
+      stability="Slight drop (after/before ${pct}%)"
+    else
+      stability="Stable (after/before ${pct}%)"
+    fi
+  fi
+  row "Thermal Stability" "$stability"
+  row "Battery Temp Before/After" "${temp_before_c} C -> ${temp_after_c} C"
+
+  local score
+  score="$(score_from_metric "$pre_mbs" "$CPU_SCORE_FLOOR" "$CPU_SCORE_CAP")"
+  BENCH_CPU_METRIC="$pre_mbs"
+  BENCH_CPU_SCORE="$score"
+  row "CPU Metric" "${pre_mbs} MB/s hashed (total all-core)"
+  row "CPU Score" "$(score_text "$score")"
+  row "GPU Stress Test" "Skipped (no on-device app/root required; GPU not tested)"
+  note "CPU stress spawns one busy loop per core for ${STRESS_SECONDS}s, then re-runs the hash benchmark to detect throttling."
+  note "Battery temperature is a proxy; SoC thermal zones are generally not readable via ADB without root."
+}
+
+run_benchmark_suite() {
+  if (( DO_STORAGE_TEST )); then
+    run_storage_test
+  fi
+  if (( DO_RAM_TEST )); then
+    run_ram_test
+  fi
+  if (( DO_CPU_TEST )); then
+    run_cpu_stress_test
+  fi
+  cleanup
+}
+
+build_benchmark_summary() {
+  section "Scorecard"
+
+  local have_all=1
+  if [[ -n "$BENCH_STORAGE_SCORE" ]]; then
+    row "Storage Score" "$(score_text "$BENCH_STORAGE_SCORE")"
+  else
+    row "Storage Score" "Not run"
+    have_all=0
+  fi
+  if [[ -n "$BENCH_RAM_SCORE" ]]; then
+    row "RAM Score" "$(score_text "$BENCH_RAM_SCORE")"
+  else
+    row "RAM Score" "Not run"
+    have_all=0
+  fi
+  if [[ -n "$BENCH_CPU_SCORE" ]]; then
+    row "CPU Score" "$(score_text "$BENCH_CPU_SCORE")"
+  else
+    row "CPU Score" "Not run"
+    have_all=0
+  fi
+
+  if (( have_all )); then
+    local overall
+    overall="$(awk -v s="$BENCH_STORAGE_SCORE" -v r="$BENCH_RAM_SCORE" -v c="$BENCH_CPU_SCORE" 'BEGIN {
+      v = 0.40 * s + 0.25 * r + 0.35 * c;
+      if (v < 0) v = 0;
+      if (v > 100) v = 100;
+      printf "%.0f", v;
+    }')"
+    BENCH_OVERALL_SCORE="$overall"
+    VERDICT="$(score_label "$overall") ($overall/100)"
+    row "Overall Device Score" "$(score_text "$overall")"
+  else
+    BENCH_OVERALL_SCORE=""
+    local single=""
+    if [[ -n "$BENCH_STORAGE_SCORE" ]]; then single="$BENCH_STORAGE_SCORE"
+    elif [[ -n "$BENCH_RAM_SCORE" ]]; then single="$BENCH_RAM_SCORE"
+    elif [[ -n "$BENCH_CPU_SCORE" ]]; then single="$BENCH_CPU_SCORE"
+    fi
+    if [[ -n "$single" ]]; then
+      VERDICT="$(score_label "$single") ($single/100 test score)"
+    else
+      VERDICT="Tests Skipped"
+    fi
+    row "Overall Device Score" "Not calculated (run --benchmark to run all three tests)"
+  fi
+
+  local mfr mdl
+  mfr="$(prop ro.product.manufacturer)"
+  mdl="$(prop ro.product.model)"
+  row "Device" "${mfr:-Unknown} ${mdl:-}"
+  row "GPU Stress Test" "Skipped (not included; no app/root install required)"
+  row "Score Scale" "85-100 Excellent | 70-84 Very Good | 55-69 Good | 40-54 Average | 25-39 Below Average | 0-24 Bad"
+  row "Reference Scores" "MacBook Air M2 (8 GB): 57 (Good) | Samsung Galaxy S20 5G (Android 16): 42 (Average)"
+  note "The score is a relative index calibrated against the reference devices; compare devices using the same flags/tool."
+  note "Additional checks that help: dw --deep for bootloader, patch age, storage, battery health and sensors; run benchmark while charging to spot thermal throttling."
 }
 
 # ---------------------------------------------------------------------------
@@ -1536,6 +1973,19 @@ write_outputs() {
 main() {
   parse_args "$@"
   find_adb
+  trap cleanup EXIT INT TERM
+
+  if (( BENCH_MODE )); then
+    detect_device
+    collect_device_data
+    run_benchmark_suite
+    build_benchmark_summary
+    apply_redaction
+    _build_text "$COLOR_ON"
+    write_outputs
+    exit 0
+  fi
+
   detect_device
   collect_device_data
 

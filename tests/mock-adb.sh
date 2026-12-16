@@ -260,6 +260,36 @@ EOF
     # No root indicators in mock.
     exit 0
     ;;
+  "dd if=/dev/zero of=/data/local/tmp/droidwild-storage-test-"*)
+    sleep 0.05
+    exit 0
+    ;;
+  "test -f /data/local/tmp/droidwild-storage-test-"*)
+    echo "yes"
+    exit 0
+    ;;
+  "dd if=/data/local/tmp/droidwild-storage-test-"*)
+    sleep 0.05
+    exit 0
+    ;;
+  "rm -f /data/local/tmp/droidwild-storage-test-"*|"sync")
+    exit 0
+    ;;
+  "dd if=/dev/zero of=/dev/null "*) 
+    sleep 0.05
+    exit 0
+    ;;
+  i=0*sha256sum*)
+    sleep 0.2
+    exit 0
+    ;;
+  i=0*md5sum*|i=0*cksum*)
+    exit 0
+    ;;
+  pids=*)
+    sleep 0.1
+    exit 0
+    ;;
   *)
     # Unknown shell command: return empty successfully.
     exit 0
