@@ -67,7 +67,7 @@ Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep
 
 | Option | What it does |
 |---|---|
-| `--deep` | Adds apps, disabled packages, system package count, default launcher, accessibility services and sensors. |
+| `--deep` | Adds apps, disabled packages, system package count, default launcher, accessibility services and sensors **plus** the storage speed test (2 GiB temp file), RAM test, CPU stress test and benchmark scorecard. |
 | `--redact` | Masks serial, Android ID, device name, hostname, Wi-Fi/Bluetooth MACs, IPv4 addresses, SSID and UUIDs. |
 | `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-S20_20261215-200147.log`; uses the phone's Device Name setting, sanitized for filenames; `REDACTED` when `--redact` is set). |
 | `-s ID`, `--serial ID` | Use a specific device serial instead of the first connected authorized device. |
@@ -85,7 +85,7 @@ Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep
 
 | Option | What it does |
 |---|---|
-| `-Deep` | Same as `--deep`. |
+| `-Deep` | Same as `--deep`, including storage, RAM and CPU tests plus the scorecard. |
 | `-Redact` | Same as `--redact`. |
 | `-OutputDir DIR` | Same as `--output DIR`. |
 | `-Serial ID` | Same as `--serial ID`. |

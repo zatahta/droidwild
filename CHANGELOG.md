@@ -14,6 +14,7 @@ All notable changes to droidwild are documented here.
 ## [Unreleased]
 
 ### Changed
+- `--deep` / `-Deep` now also runs the storage speed test (2 GiB default), RAM test, CPU stress test (30s default) and benchmark scorecard, appended after the Deep Check section and before Summary. `--storage-size` / `--stress-seconds` apply; `--deep --redact` masks identifiers in the test output too.
 - Report files from `-OutputDir` / `--output` are now named `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` (Android Device Name setting, sanitized for filenames; falls back to model) instead of `droidwild-YYYYMMDD-HHMMSS.*`. Under `-Redact` / `--redact` the device tag is `REDACTED`.
 
 ## [1.0.1] - 2026-12-15

@@ -1760,7 +1760,7 @@ function Build-Text {
         if ($script:DoRamTest) { $mode += ' ram' }
         if ($script:DoCpuTest) { $mode += ' cpu' }
     }
-    elseif ($Deep) { $mode += ' + Deep' }
+    elseif ($Deep) { $mode += ' + Deep + Benchmark tests' }
     if ($Redact) { $mode += ' + Redacted' }
     $devLabel = $script:Serial
     if ($Redact) { $devLabel = Protect-Line $script:Serial }
@@ -1913,7 +1913,7 @@ function Build-Html {
         if ($script:DoRamTest) { $mode += ' ram' }
         if ($script:DoCpuTest) { $mode += ' cpu' }
     }
-    elseif ($Deep) { $mode += ' + Deep' }
+    elseif ($Deep) { $mode += ' + Deep + Benchmark tests' }
     if ($Redact) { $mode += ' + Redacted' }
     $devLabel = $script:Serial
     if ($Redact) { $devLabel = Protect-Line $script:Serial }
@@ -2053,6 +2053,16 @@ if ($StorageTest -or $RamTest -or $StressTest -or $Benchmark) {
     }
     $script:StressSeconds = $StressSeconds
 }
+elseif ($Deep) {
+    $script:DoStorageTest = $true
+    $script:DoRamTest = $true
+    $script:DoCpuTest = $true
+    $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
+    if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
+        Fail '-StorageSize must be between 64 MiB and 16384 MiB'
+    }
+    $script:StressSeconds = $StressSeconds
+}
 
 Find-Adb
 if ($script:BenchMode) {
@@ -2080,7 +2090,19 @@ Collect-Storage
 Collect-Security
 Collect-Hardware
 Collect-Network
-if ($Deep) { Collect-Deep }
+if ($Deep) {
+    Collect-Deep
+    $script:DoStorageTest = $true
+    $script:DoRamTest = $true
+    $script:DoCpuTest = $true
+    try {
+        Invoke-BenchmarkSuite
+        Build-BenchmarkSummary
+    }
+    finally {
+        Remove-BenchAdbFile
+    }
+}
 Build-Summary
 
 Apply-Redaction

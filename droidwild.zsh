@@ -1360,7 +1360,7 @@ _build_text() {
     (( DO_RAM_TEST )) && mode+=" ram"
     (( DO_CPU_TEST )) && mode+=" cpu"
   else
-    (( DEEP )) && mode+=" + Deep"
+    (( DEEP )) && mode+=" + Deep + Benchmark tests"
   fi
   (( REDACT )) && mode+=" + Redacted"
   (( REDACT )) && dev_label="$(redact_line "$SERIAL")"
@@ -1512,7 +1512,7 @@ _build_html() {
     (( DO_RAM_TEST )) && mode+=" ram"
     (( DO_CPU_TEST )) && mode+=" cpu"
   else
-    (( DEEP )) && mode+=" + Deep"
+    (( DEEP )) && mode+=" + Deep + Benchmark tests"
   fi
   (( REDACT )) && mode+=" + Redacted"
   (( REDACT )) && dev_label="$(redact_line "$SERIAL")"
@@ -1997,6 +1997,11 @@ main() {
   collect_network
   if (( DEEP )); then
     collect_deep
+    DO_STORAGE_TEST=1
+    DO_RAM_TEST=1
+    DO_CPU_TEST=1
+    run_benchmark_suite
+    build_benchmark_summary
   fi
   build_summary
 
