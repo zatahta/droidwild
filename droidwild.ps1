@@ -775,6 +775,39 @@ function Collect-AndroidStorageDetails {
     $script:StorageVendor = $vendor
     $script:StorageFirmware = $fw
 }
+function Get-CryptoSummary {
+    $raw = Get-Prop 'ro.crypto.state'
+    $type = Get-Prop 'ro.crypto.type'
+    $meta = Get-Prop 'ro.crypto.volume.metadata.method'
+    $fmode = Get-Prop 'ro.crypto.volume.filenames_mode'
+    $details = @()
+    if ($type) { $details += "$type-based" }
+    if ($meta) { $details += "metadata=$meta" }
+    if ($fmode) { $details += "filenames=$fmode" }
+    $detailText = ''
+    if ($details.Count -gt 0) { $detailText = " ($($details -join ', '))" }
+    if ($raw -eq 'unencrypted') { return 'unencrypted' }
+    if ($raw -eq 'encrypted') { return "encrypted$detailText" }
+    if ($meta -or $fmode -or $type) {
+        $rawSuffix = ''
+        if ($raw) { $rawSuffix = " [ro.crypto.state=$raw]" }
+        return "encrypted$detailText$rawSuffix"
+    }
+    if ($raw) { return "$raw$detailText" }
+    return 'Unknown'
+}
+
+function Get-CryptoStateClass {
+    $raw = Get-Prop 'ro.crypto.state'
+    $type = Get-Prop 'ro.crypto.type'
+    $meta = Get-Prop 'ro.crypto.volume.metadata.method'
+    $fmode = Get-Prop 'ro.crypto.volume.filenames_mode'
+    if ($raw -eq 'unencrypted') { return 'unencrypted' }
+    if ($raw -eq 'encrypted' -or $meta -or $fmode -or $type) { return 'encrypted' }
+    if ($raw) { return $raw }
+    return 'unknown'
+}
+
 # ---------------------------------------------------------------------------
 # Section: Identity
 # ---------------------------------------------------------------------------
