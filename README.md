@@ -60,7 +60,7 @@ Or run directly without installing: `./droidwild.zsh` with the same options.
 Fresh Windows machine with no repo downloaded — one-line install (downloads `droidwild.ps1` + `dw.cmd`, adds `dw` to PATH, and auto-downloads Android Platform Tools `adb` into the install folder if no `adb` is found):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $s=(iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -UseBasicParsing).Content; iex $s"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $p=Join-Path $env:TEMP 'droidwild-install.ps1'; iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p -UseBasicParsing; & powershell -ExecutionPolicy Bypass -File $p"
 ```
 
 Then open a **NEW** terminal and run:

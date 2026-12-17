@@ -26,7 +26,7 @@
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $s=(iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -UseBasicParsing).Content; iex $s"
+    powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $p=Join-Path $env:TEMP 'droidwild-install.ps1'; iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p -UseBasicParsing; & powershell -ExecutionPolicy Bypass -File $p"
 #>
 [CmdletBinding()]
 param(
@@ -93,7 +93,7 @@ $remoteBase = ''
 if (-not [string]::IsNullOrWhiteSpace($FromGitHub)) {
     $remoteBase = $FromGitHub.TrimEnd('/')
 }
-elseif ([string]::IsNullOrWhiteSpace($srcDir) -or -not (Test-Path -LiteralPath $srcScript) -or -not (Test-Path -LiteralPath $srcCmd)) {
+elseif ([string]::IsNullOrWhiteSpace($srcDir) -or -not (Test-Path -LiteralPath $srcScript)) {
     $remoteBase = 'https://raw.githubusercontent.com/zatahta/droidwild/main'
 }
 
@@ -101,28 +101,30 @@ if (-not (Test-Path -LiteralPath $InstallDir)) {
     New-Item -Path $InstallDir -ItemType Directory -Force | Out-Null
 }
 
+# Installed script uses a non-command name so no PowerShell execution-policy
+# conflict can shadow the dw.cmd shim (-ExecutionPolicy Bypass).
+$corePath = Join-Path $InstallDir 'droidwild-core.ps1'
+$legacyPath = Join-Path $InstallDir 'droidwild.ps1'
+if (Test-Path -LiteralPath $legacyPath) { try { Remove-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue } catch { } }
+
 if ($remoteBase) {
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
-    $destScript = Join-Path $InstallDir 'droidwild.ps1'
-    $destCmd = Join-Path $InstallDir 'dw.cmd'
-    Write-Host "Downloading droidwild.ps1 and dw.cmd from $remoteBase ..."
+    Write-Host "Downloading droidwild.ps1 from $remoteBase ..."
     try {
-        Invoke-WebRequest -Uri ($remoteBase + '/droidwild.ps1') -OutFile $destScript -UseBasicParsing
-        Invoke-WebRequest -Uri ($remoteBase + '/dw.cmd') -OutFile $destCmd -UseBasicParsing
+        Invoke-WebRequest -Uri ($remoteBase + '/droidwild.ps1') -OutFile $corePath -UseBasicParsing
     }
     catch {
         throw "Download failed from $remoteBase : $($_.Exception.Message). Check internet access and the URL, then retry."
     }
 }
 else {
-    foreach ($required in @($srcScript, $srcCmd)) {
-        if ([string]::IsNullOrWhiteSpace($required) -or -not (Test-Path -LiteralPath $required)) {
-            throw "Missing required file: $required"
-        }
+    if ([string]::IsNullOrWhiteSpace($srcScript) -or -not (Test-Path -LiteralPath $srcScript)) {
+        throw "Missing required file: $srcScript"
     }
-    Copy-Item -LiteralPath $srcScript -Destination (Join-Path $InstallDir 'droidwild.ps1') -Force
-    Copy-Item -LiteralPath $srcCmd -Destination (Join-Path $InstallDir 'dw.cmd') -Force
+    Copy-Item -LiteralPath $srcScript -Destination $corePath -Force
 }
+$shimText = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0droidwild-core.ps1`" %*`r`nexit /b %errorlevel%`r`n"
+Set-Content -LiteralPath (Join-Path $InstallDir 'dw.cmd') -Value $shimText -Encoding ASCII -NoNewline
 
 # Ensure adb (Android Platform Tools) is available; download the official
 # Windows platform-tools zip automatically when no adb is found.

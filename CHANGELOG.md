@@ -17,6 +17,8 @@ All notable changes to droidwild are documented here.
 - Automatic Android Platform Tools (`adb`) bootstrap: if `adb` is missing, `droidwild.zsh` and `droidwild.ps1` download the official `platform-tools-latest-*.zip` from Google and extract it to `~/.local/share/droidwild/platform-tools` (macOS/Linux) or `%LOCALAPPDATA%\Programs\droidwild\platform-tools` (Windows); the Windows and Unix installers also provide one-line remote install (downloads scripts + adb). No manual adb download/PATH setup required; `DROIDWILD_ADB` still overrides.
 
 ### Fixed
+- Installed Windows command (`dw`) avoids PowerShell execution-policy conflicts by installing the script as `droidwild-core.ps1` and pointing `dw.cmd` at it (typing `dw` always runs the `-ExecutionPolicy Bypass` shim; old `droidwild.ps1` is removed on reinstall).
+- One-line installer avoids `iex` (downloads `install.ps1` to a temp file and runs it with `-ExecutionPolicy Bypass`), reducing AMSI/Defender friction.
 - Windows fresh-machine install: `install.ps1` now supports `-FromGitHub` and auto-downloads `droidwild.ps1` + `dw.cmd` when run without local files (e.g. via `irm .../install.ps1 | iex`). README now includes the one-line Windows install command and clone-first instructions so the script no longer has to be downloaded manually.
 - Windows PowerShell 5.1 storage detection rewritten to use simple single-line `adb shell` commands (avoids multi-line/CRLF quoting issues), plus `.gitattributes` LF rules and broader `adb.exe` discovery paths.
 
