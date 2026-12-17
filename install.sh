@@ -10,7 +10,25 @@ set -e
 emulate -L zsh
 
 src="${0:A:h}/droidwild.zsh"
-[[ -f "$src" ]] || { print -u2 -- "install.sh: droidwild.zsh not found next to install.sh"; exit 1; }
+if [[ ! -f "$src" ]]; then
+  data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/droidwild"
+  if ! mkdir -p -- "$data_dir" 2>/dev/null; then
+    print -u2 -- "install.sh: could not create $data_dir"
+    exit 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    print -u2 -- "install.sh: droidwild.zsh not found locally and curl is unavailable for download."
+    exit 1
+  fi
+  print -r -- "Downloading droidwild.zsh from GitHub..."
+  if ! curl -fsSL --retry 3 -o "$data_dir/droidwild.zsh.tmp" "https://raw.githubusercontent.com/zatahta/droidwild/main/droidwild.zsh"; then
+    rm -f -- "$data_dir/droidwild.zsh.tmp" 2>/dev/null
+    print -u2 -- "install.sh: failed to download droidwild.zsh. Check internet access and retry."
+    exit 1
+  fi
+  mv -f -- "$data_dir/droidwild.zsh.tmp" "$data_dir/droidwild.zsh"
+  src="$data_dir/droidwild.zsh"
+fi
 chmod +x "$src"
 
 choose_dir() {
@@ -58,5 +76,6 @@ case ":$PATH:" in
     ;;
 esac
 
+print -r -- "adb (Android Platform Tools) will be downloaded automatically on first run if missing."
 print -r -- "Connect an Android phone with USB debugging enabled, then run: dw"
 print -r -- "Examples:   dw --deep --redact   |   dw --output ~/Desktop/android-report"

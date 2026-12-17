@@ -124,6 +124,38 @@ else {
     Copy-Item -LiteralPath $srcCmd -Destination (Join-Path $InstallDir 'dw.cmd') -Force
 }
 
+# Ensure adb (Android Platform Tools) is available; download the official
+# Windows platform-tools zip automatically when no adb is found.
+$bundledAdb = Join-Path $InstallDir 'platform-tools\adb.exe'
+$hasAdb = (Test-Path -LiteralPath $bundledAdb -PathType Leaf)
+if (-not $hasAdb) {
+    $adbCmd = Get-Command adb -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($adbCmd) { $hasAdb = $true }
+}
+if (-not $hasAdb) {
+    $zipPath = $null
+    try {
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+        Write-Host 'adb not found. Downloading Android Platform Tools automatically...'
+        $zipPath = Join-Path ([System.IO.Path]::GetTempPath()) ("droidwild-platform-tools-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".zip")
+        Invoke-WebRequest -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile $zipPath -UseBasicParsing
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $InstallDir -Force
+        if (Test-Path -LiteralPath $bundledAdb -PathType Leaf) {
+            Write-Host "adb ready: $bundledAdb"
+        }
+        else {
+            Write-Host '[WARN] Platform Tools download did not produce platform-tools\adb.exe; droidwild will try again on first run.' -ForegroundColor Yellow
+        }
+    }
+    catch {
+        Write-Host ('[WARN] Automatic adb download failed: {0}' -f $_.Exception.Message) -ForegroundColor Yellow
+        Write-Host '       droidwild will try to download adb automatically on first run, or install Android Platform Tools manually.' -ForegroundColor Yellow
+    }
+    finally {
+        if ($zipPath -and (Test-Path -LiteralPath $zipPath)) { try { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue } catch { } }
+    }
+}
+
 $current = Get-UserPath
 $entries = @($current -split ';' | Where-Object { $_ })
 $already = $false

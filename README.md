@@ -30,6 +30,14 @@ Connect an Android phone with USB debugging enabled, run `dw` (or `./droidwild.z
 
 **macOS / Linux:**
 
+Fresh Mac/Linux machine with no repo downloaded — one-line install (downloads `droidwild.zsh` and adds `dw` to PATH; `adb` is auto-downloaded on first run if missing):
+
+```zsh
+curl -fsSL https://raw.githubusercontent.com/zatahta/droidwild/main/install.sh | zsh
+```
+
+Or clone locally:
+
 ```zsh
 git clone https://github.com/zatahta/droidwild.git
 cd droidwild
@@ -49,7 +57,7 @@ Or run directly without installing: `./droidwild.zsh` with the same options.
 
 **Windows (PowerShell):**
 
-Fresh Windows machine with no repo downloaded — one-line install (downloads `droidwild.ps1` + `dw.cmd`, adds `dw` to PATH):
+Fresh Windows machine with no repo downloaded — one-line install (downloads `droidwild.ps1` + `dw.cmd`, adds `dw` to PATH, and auto-downloads Android Platform Tools `adb` into the install folder if no `adb` is found):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $s=(iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -UseBasicParsing).Content; iex $s"
@@ -77,6 +85,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 Or run directly from the cloned folder: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep -Redact` (or `.\dw.cmd -Deep -Redact`). If you see a red "running scripts is disabled on this system" error, use the `powershell -ExecutionPolicy Bypass ...` form or `dw.cmd`.
+
+If `adb` is missing, **droidwild downloads Android Platform Tools automatically** on first run (Windows: `%LOCALAPPDATA%\Programs\droidwild\platform-tools\adb.exe`; macOS/Linux: `~/.local/share/droidwild/platform-tools/adb`) from Google's official `dl.google.com/android/repository/platform-tools-latest-*.zip`. No manual unzip or PATH edit needed. Set `DROIDWILD_ADB` to override with a specific `adb` path. If the download fails, it shows manual install instructions.
 
 ## Options
 
@@ -113,7 +123,7 @@ Or run directly from the cloned folder: `powershell -ExecutionPolicy Bypass -Fil
 | `-NoColor` / `-Color` | Disable or force ANSI colors (also honors `NO_COLOR`). |
 | `-Help` / `-Version` | Help / version. |
 
-Both scripts accept `DROIDWILD_ADB` env var to point at a custom `adb` binary, and `DROIDWILD_TIMEOUT` (zsh) for per-command timeout seconds (default 20).
+Both scripts accept `DROIDWILD_ADB` env var to point at a custom `adb` binary, and `DROIDWILD_TIMEOUT` (zsh) for per-command timeout seconds (default 20). If `adb` is not installed, the installer and the scripts automatically download Android Platform Tools from Google's official URL (`https://dl.google.com/android/repository/platform-tools-latest-<os>.zip`) into a per-user folder and use it — no manual setup required.
 
 ### Exit codes
 
@@ -166,7 +176,7 @@ Other useful checks to learn more about hardware condition: `dw --deep` (bootloa
 - **Audit mode is read-only.** droidwild never runs install, push, pull, settings changes, reboots or wipes.
 - **Benchmark modes are opt-in:** `--storage-test` / `--benchmark` temporarily write a test file in `/data/local/tmp` (default 2 GiB) and delete it on exit/interrupt; `--stress-test` runs CPU busy loops for the chosen duration (heats the device); RAM integrity testing and GPU stress are skipped without root/app installation.
 - **No personal files or messages are read.** Only system properties, `dumpsys` service state, package lists, storage stats and `/proc` counters.
-- **No network requests** are made by droidwild itself; ADB communicates with the connected device over USB or your local network if you set up wireless ADB.
+- **No telemetry.** The only network access is the one-time automatic download of Android Platform Tools (`adb`) from Google's official URL when `adb` is missing; the audit itself makes no network requests. ADB communicates with the connected device over USB or your local network if you set up wireless ADB.
 - **Sensitive IDs not queried:** IMEI/MEID, phone number, Google account, SMS/call logs, contacts, app data. Android restricts IMEI to privileged/system apps anyway.
 - **Not available without root / sign-in:** crash/ANR stability logs, Play Protect scan state, FRP/Google account state, exact battery cycle count on builds that don't expose it, hardware lens/sensor function tests. droidwild says `N/A` and tells you what to verify on-device instead of inventing data.
 - **`-Redact` / `--redact`** applies retroactively to every report record and to the header device serial before rendering terminal and all exported files. Mask tokens: `[REDACTED]`, `[REDACTED-UUID]`, `[REDACTED-MAC]`, `[REDACTED-IP]`. Review shared reports anyway; app package names and model/firmware versions are not personal but remain visible.
