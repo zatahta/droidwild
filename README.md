@@ -31,6 +31,8 @@ Connect an Android phone with USB debugging enabled, run `dw` (or `./droidwild.z
 **macOS / Linux:**
 
 ```zsh
+git clone https://github.com/zatahta/droidwild.git
+cd droidwild
 ./install.sh
 dw                         # full audit
 dw --deep                  # deeper check + storage/RAM/CPU tests (non-redacted)
@@ -47,8 +49,15 @@ Or run directly without installing: `./droidwild.zsh` with the same options.
 
 **Windows (PowerShell):**
 
+Fresh Windows machine with no repo downloaded — one-line install (downloads `droidwild.ps1` + `dw.cmd`, adds `dw` to PATH):
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1 | iex"
+```
+
+Then open a **NEW** terminal and run:
+
+```powershell
 dw
 dw -Deep
 dw -Deep -Redact
@@ -59,7 +68,15 @@ dw -StressTest
 dw -Benchmark
 ```
 
-Or run directly: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep -Redact` (or `dw.cmd` next to the script).
+Or clone first and install locally:
+
+```powershell
+git clone https://github.com/zatahta/droidwild.git
+cd droidwild
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Or run directly from the cloned folder: `powershell -ExecutionPolicy Bypass -File .\droidwild.ps1 -Deep -Redact` (or `.\dw.cmd -Deep -Redact`). If you see a red "running scripts is disabled on this system" error, use the `powershell -ExecutionPolicy Bypass ...` form or `dw.cmd`.
 
 ## Options
 

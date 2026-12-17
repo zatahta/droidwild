@@ -13,6 +13,10 @@ All notable changes to droidwild are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- Windows fresh-machine install: `install.ps1` now supports `-FromGitHub` and auto-downloads `droidwild.ps1` + `dw.cmd` when run without local files (e.g. via `irm .../install.ps1 | iex`). README now includes the one-line Windows install command and clone-first instructions so the script no longer has to be downloaded manually.
+- Windows PowerShell 5.1 storage detection rewritten to use simple single-line `adb shell` commands (avoids multi-line/CRLF quoting issues), plus `.gitattributes` LF rules and broader `adb.exe` discovery paths.
+
 ### Changed
 - Storage benchmark size is now automatic by detected storage type: HDD 256 MiB (under 500 MB), eMMC 1024 MiB (1 GiB), UFS 3072 MiB (3 GiB), NVMe 5120 MiB (5 GiB). Other/unknown storage runs a 64 MiB write probe and scales the file size (256/1024/3072/5120 MiB) by probe speed. `--storage-size` / `-StorageSize` remains an optional manual override.
 - Added full drive detail reporting in Storage and Storage Speed Test sections: drive type, drive node, model, serial, NAND maker (when exposed), controller, vendor and firmware; serial is included in `--redact` masking.

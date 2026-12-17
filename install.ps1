@@ -13,16 +13,26 @@
 .PARAMETER Uninstall
     Removes the install folder and the PATH entry.
 
+.PARAMETER FromGitHub
+    Optional raw base URL, for example
+    https://raw.githubusercontent.com/zatahta/droidwild/main
+    When set (or when run without local files, e.g. via irm | iex),
+    droidwild.ps1 and dw.cmd are downloaded from that URL.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1 | iex"
 #>
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\droidwild'),
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [string]$FromGitHub = ''
 )
 
 Set-StrictMode -Version Latest
@@ -79,18 +89,40 @@ if ($Uninstall) {
     exit 0
 }
 
-foreach ($required in @($srcScript, $srcCmd)) {
-    if ([string]::IsNullOrWhiteSpace($required) -or -not (Test-Path -LiteralPath $required)) {
-        throw "Missing required file: $required"
-    }
+$remoteBase = ''
+if (-not [string]::IsNullOrWhiteSpace($FromGitHub)) {
+    $remoteBase = $FromGitHub.TrimEnd('/')
+}
+elseif ([string]::IsNullOrWhiteSpace($srcDir) -or -not (Test-Path -LiteralPath $srcScript) -or -not (Test-Path -LiteralPath $srcCmd)) {
+    $remoteBase = 'https://raw.githubusercontent.com/zatahta/droidwild/main'
 }
 
 if (-not (Test-Path -LiteralPath $InstallDir)) {
     New-Item -Path $InstallDir -ItemType Directory -Force | Out-Null
 }
 
-Copy-Item -LiteralPath $srcScript -Destination (Join-Path $InstallDir 'droidwild.ps1') -Force
-Copy-Item -LiteralPath $srcCmd -Destination (Join-Path $InstallDir 'dw.cmd') -Force
+if ($remoteBase) {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+    $destScript = Join-Path $InstallDir 'droidwild.ps1'
+    $destCmd = Join-Path $InstallDir 'dw.cmd'
+    Write-Host "Downloading droidwild.ps1 and dw.cmd from $remoteBase ..."
+    try {
+        Invoke-WebRequest -Uri ($remoteBase + '/droidwild.ps1') -OutFile $destScript -UseBasicParsing
+        Invoke-WebRequest -Uri ($remoteBase + '/dw.cmd') -OutFile $destCmd -UseBasicParsing
+    }
+    catch {
+        throw "Download failed from $remoteBase : $($_.Exception.Message). Check internet access and the URL, then retry."
+    }
+}
+else {
+    foreach ($required in @($srcScript, $srcCmd)) {
+        if ([string]::IsNullOrWhiteSpace($required) -or -not (Test-Path -LiteralPath $required)) {
+            throw "Missing required file: $required"
+        }
+    }
+    Copy-Item -LiteralPath $srcScript -Destination (Join-Path $InstallDir 'droidwild.ps1') -Force
+    Copy-Item -LiteralPath $srcCmd -Destination (Join-Path $InstallDir 'dw.cmd') -Force
+}
 
 $current = Get-UserPath
 $entries = @($current -split ';' | Where-Object { $_ })
