@@ -26,7 +26,7 @@
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1 | iex"
+    powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $s=(iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -UseBasicParsing).Content; iex $s"
 #>
 [CmdletBinding()]
 param(

@@ -52,7 +52,7 @@ Or run directly without installing: `./droidwild.zsh` with the same options.
 Fresh Windows machine with no repo downloaded — one-line install (downloads `droidwild.ps1` + `dw.cmd`, adds `dw` to PATH):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1 | iex"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $s=(iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -UseBasicParsing).Content; iex $s"
 ```
 
 Then open a **NEW** terminal and run:
