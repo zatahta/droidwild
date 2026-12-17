@@ -81,6 +81,9 @@ jobs:
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -NoColor -OutputDir out-ps
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -Redact -NoColor -OutputDir out-ps-redact
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Benchmark -StorageSize 64 -StressSeconds 5 -NoColor -OutputDir out-ps-bench
+
+      - name: Validate PowerShell mock reports
+        run: |
           python3 - <<'PY'
           import glob, json
           for pattern in ("out-ps/*.json", "out-ps-redact/*.json", "out-ps-bench/*.json"):
