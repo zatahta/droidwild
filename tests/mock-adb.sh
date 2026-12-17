@@ -270,6 +270,58 @@ android.sensor.magnetometer
 android.sensor.proximity
 EOF
     ;;
+  "getprop ro.boot.bootdevice")
+    echo "1d84000.ufshc"
+    exit 0
+    ;;
+  "ls /sys/block 2>/dev/null"|"ls /sys/block")
+    echo "sda"
+    exit 0
+    ;;
+  "cat /sys/block/sda/queue/rotational 2>/dev/null"|"cat /sys/block/sda/queue/rotational")
+    echo "0"
+    exit 0
+    ;;
+  "cat /sys/block/sda/device/vendor 2>/dev/null")
+    echo "SAMSUNG"
+    exit 0
+    ;;
+  "cat /sys/block/sda/device/model 2>/dev/null")
+    echo "SAMSUNG UFS 3.1 128GB"
+    exit 0
+    ;;
+  "cat /sys/block/sda/device/name 2>/dev/null")
+    echo ""
+    exit 0
+    ;;
+  "cat /sys/block/sda/device/serial 2>/dev/null")
+    echo "UFSMOCK123456"
+    exit 0
+    ;;
+  "cat /sys/block/sda/device/manfid 2>/dev/null")
+    echo ""
+    exit 0
+    ;;
+  "cat /sys/block/sda/device/type 2>/dev/null")
+    echo ""
+    exit 0
+    ;;
+  "cat /sys/block/sda/device/firmware_rev 2>/dev/null")
+    echo "0001"
+    exit 0
+    ;;
+  "cat /sys/class/scsi_host/host*/proc_name 2>/dev/null")
+    echo "ufshcd"
+    exit 0
+    ;;
+  "ls /sys/class/ufs 2>/dev/null")
+    echo "1d84000.ufshc"
+    exit 0
+    ;;
+  "ls /sys/class/nvme 2>/dev/null")
+    echo ""
+    exit 0
+    ;;
   "command -v su"*)
     # No root indicators in mock.
     exit 0

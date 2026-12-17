@@ -370,7 +370,14 @@ function Find-Adb {
     $candidates = @()
     if ($env:DROIDWILD_ADB) { $candidates += $env:DROIDWILD_ADB }
     $cmd = Get-Command adb -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { $candidates += $cmd.Source }
+    if ($cmd) {
+        $cmdPath = ''
+        try { $cmdPath = [string]$cmd.Path } catch { $cmdPath = '' }
+        if (-not $cmdPath) { try { $cmdPath = [string]$cmd.Source } catch { $cmdPath = '' } }
+        if ($cmdPath) { $candidates += $cmdPath }
+    }
+    try { $candidates += (Join-Path (Get-Location).Path 'adb.exe') } catch { }
+    try { $candidates += (Join-Path (Get-Location).Path 'platform-tools\adb.exe') } catch { }
     if ($env:ANDROID_HOME) {
         $candidates += (Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe')
         $candidates += (Join-Path $env:ANDROID_HOME 'platform-tools/adb')
@@ -379,8 +386,16 @@ function Find-Adb {
         $candidates += (Join-Path $env:ANDROID_SDK_ROOT 'platform-tools\adb.exe')
         $candidates += (Join-Path $env:ANDROID_SDK_ROOT 'platform-tools/adb')
     }
-    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe') }
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe')
+        $candidates += (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\adb.exe')
+    }
     if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'Android\platform-tools\adb.exe') }
+    if ($env:USERPROFILE) {
+        $candidates += (Join-Path $env:USERPROFILE 'platform-tools\adb.exe')
+        $candidates += (Join-Path $env:USERPROFILE 'AppData\Local\Android\Sdk\platform-tools\adb.exe')
+    }
+    if ($env:ProgramData) { $candidates += (Join-Path $env:ProgramData 'chocolatey\bin\adb.exe') }
     $candidates += 'C:\platform-tools\adb.exe'
     if ($env:HOME) {
         $candidates += "$env:HOME/Library/Android/sdk/platform-tools/adb"
@@ -588,131 +603,130 @@ function Collect-DeviceData {
 }
 
 function Collect-AndroidStorageDetails {
-    $scriptText = @'
-boot=$(getprop ro.boot.bootdevice 2>/dev/null)
-rd() { if [ -r "$1" ]; then cat "$1" 2>/dev/null | tr -d "\r\n"; fi; }
-blks=""
-for d in /sys/block/*; do
-  n=${d##*/}
-  case "$n" in loop*|ram*|zram*|dm-*|md*|sr*) continue;; esac
-  blks="$blks $n"
-done
-pick=""
-for pref in nvme sd mmcblk; do
-  for n in $blks; do
-    case "$n" in
-      ${pref}*) if [ -z "$pick" ]; then pick=$n; fi;;
-    esac
-  done
-done
-if [ -z "$pick" ]; then pick=$(echo $blks | awk '{print $1}'); fi
-base="/sys/block/$pick"
-rot=$(rd "$base/queue/rotational")
-vendor=$(rd "$base/device/vendor")
-model=$(rd "$base/device/model")
-name=$(rd "$base/device/name")
-serial=$(rd "$base/device/serial")
-manfid=$(rd "$base/device/manfid")
-devtype=$(rd "$base/device/type")
-fw=$(rd "$base/device/firmware_rev")
-procnames=""
-for h in /sys/class/scsi_host/host*; do
-  p=$(rd "$h/proc_name"); if [ -n "$p" ]; then procnames="$procnames $p"; fi
-done
-ufs_present=0
-if [ -d /sys/class/ufs ]; then ufs_present=1; fi
-case "$boot" in *ufs*) ufs_present=1;; esac
-case "$procnames" in *ufshcd*|*ufs*) ufs_present=1;; esac
-nvme_cls=""
-for x in /sys/class/nvme/nvme*; do if [ -d "$x" ]; then nvme_cls="$x"; break; fi; done
-stype="other"
-case "$pick" in
-  nvme*) stype="nvme";;
-  mmcblk*)
-    if [ "$devtype" = "SD" ]; then stype="other"; else stype="emmc"; fi;;
-  sd*)
-    if [ "$ufs_present" = "1" ]; then stype="ufs"
-    elif [ "$rot" = "1" ]; then stype="hdd"
-    else stype="other"; fi;;
-esac
-case "$boot" in *ufshc*|*ufs*) if [ "$stype" = "other" ] || [ -z "$pick" ]; then stype="ufs"; fi;; esac
-if [ -z "$model" ]; then
-  if [ "$stype" = "emmc" ] || [ "$stype" = "ufs" ]; then model="$name"; fi
-fi
-nand=""
-case "$manfid" in
-  0x15|15) nand="Samsung";;
-  0x90|90) nand="SK Hynix";;
-  0x2c|2c) nand="Micron";;
-  0x45|45) nand="SanDisk/Western Digital";;
-  0x11|11|0x98|98) nand="Toshiba/Kioxia";;
-  0x70|70) nand="Kingston";;
-  "") ;;
-  *) nand="JEDEC $manfid";;
-esac
-if [ -z "$nand" ] && [ -n "$vendor" ]; then nand="$vendor"; fi
-ctrl=""
-case "$pick" in
-  nvme*) ctrl=$(rd "$nvme_cls/model"); if [ -z "$ctrl" ]; then ctrl="NVMe controller"; fi;;
-  mmcblk*) ctrl="MMC/eMMC host controller";;
-  sd*) ctrl=$(echo $procnames | awk '{print $1}'); if [ -z "$ctrl" ]; then if [ "$stype" = "ufs" ]; then ctrl="UFS host controller"; else ctrl="SCSI/SATA controller"; fi; fi;;
-  *) ctrl=$(echo $procnames | awk '{print $1}');;
-esac
-if [ -n "$boot" ]; then ctrl="$ctrl ($boot)"; fi
-echo "storage_type=$stype"
-echo "storage_node=$pick"
-echo "storage_model=$model"
-echo "storage_serial=$serial"
-echo "storage_nand=$nand"
-echo "storage_controller=$ctrl"
-echo "storage_vendor=$vendor"
-echo "storage_firmware=$fw"
-'@
-    $out = Invoke-AdbSh $scriptText
-    $script:StorageType = Get-Kv $out 'storage_type'
-    if (-not $script:StorageType) { $script:StorageType = 'other' }
-    $script:StorageNode = Get-Kv $out 'storage_node'
-    $script:StorageModel = Get-Kv $out 'storage_model'
-    $script:StorageSerial = Get-Kv $out 'storage_serial'
-    $script:StorageNand = Get-Kv $out 'storage_nand'
-    $script:StorageController = Get-Kv $out 'storage_controller'
-    $script:StorageVendor = Get-Kv $out 'storage_vendor'
-    $script:StorageFirmware = Get-Kv $out 'storage_firmware'
-}
-
-function Get-CryptoSummary {
-    $raw = Get-Prop 'ro.crypto.state'
-    $type = Get-Prop 'ro.crypto.type'
-    $meta = Get-Prop 'ro.crypto.volume.metadata.method'
-    $fmode = Get-Prop 'ro.crypto.volume.filenames_mode'
-    $details = @()
-    if ($type) { $details += "$type-based" }
-    if ($meta) { $details += "metadata=$meta" }
-    if ($fmode) { $details += "filenames=$fmode" }
-    $detailText = ''
-    if ($details.Count -gt 0) { $detailText = " ($($details -join ', '))" }
-    if ($raw -eq 'unencrypted') { return 'unencrypted' }
-    if ($raw -eq 'encrypted') { return "encrypted$detailText" }
-    if ($meta -or $fmode -or $type) {
-        $rawSuffix = ''
-        if ($raw) { $rawSuffix = " [ro.crypto.state=$raw]" }
-        return "encrypted$detailText$rawSuffix"
+    # Uses simple single-line adb shell commands so Windows PowerShell 5.1 and CRLF
+    # checkouts never suffer from multi-line/quoted script argument issues.
+    $boot = Get-Trim (Invoke-AdbSh 'getprop ro.boot.bootdevice')
+    $blocksRaw = Invoke-AdbSh 'ls /sys/block 2>/dev/null'
+    $blocks = @()
+    foreach ($b in ($blocksRaw -split '\s+')) {
+        $n = $b.Trim()
+        if (-not $n) { continue }
+        if ($n -match '^(loop|ram|zram|dm-|md|sr)') { continue }
+        $blocks += $n
     }
-    if ($raw) { return "$raw$detailText" }
-    return 'Unknown'
-}
+    $pick = ''
+    foreach ($pref in @('nvme', 'sd', 'mmcblk')) {
+        foreach ($n in $blocks) {
+            if ($n.StartsWith($pref) -and -not $pick) { $pick = $n }
+        }
+    }
+    if (-not $pick -and $blocks.Count -gt 0) { $pick = $blocks[0] }
 
-function Get-CryptoStateClass {
-    $raw = Get-Prop 'ro.crypto.state'
-    $type = Get-Prop 'ro.crypto.type'
-    $meta = Get-Prop 'ro.crypto.volume.metadata.method'
-    $fmode = Get-Prop 'ro.crypto.volume.filenames_mode'
-    if ($raw -eq 'unencrypted') { return 'unencrypted' }
-    if ($raw -eq 'encrypted' -or $meta -or $fmode -or $type) { return 'encrypted' }
-    if ($raw) { return $raw }
-    return 'unknown'
-}
+    $rot = ''
+    $vendor = ''
+    $model = ''
+    $name = ''
+    $serial = ''
+    $manfid = ''
+    $devtype = ''
+    $fw = ''
+    if ($pick) {
+        $base = "/sys/block/$pick"
+        $rot = Get-Trim (Invoke-AdbSh "cat $base/queue/rotational 2>/dev/null")
+        $vendor = Get-Trim (Invoke-AdbSh "cat $base/device/vendor 2>/dev/null")
+        $model = Get-Trim (Invoke-AdbSh "cat $base/device/model 2>/dev/null")
+        $name = Get-Trim (Invoke-AdbSh "cat $base/device/name 2>/dev/null")
+        $serial = Get-Trim (Invoke-AdbSh "cat $base/device/serial 2>/dev/null")
+        $manfid = Get-Trim (Invoke-AdbSh "cat $base/device/manfid 2>/dev/null")
+        $devtype = Get-Trim (Invoke-AdbSh "cat $base/device/type 2>/dev/null")
+        $fw = Get-Trim (Invoke-AdbSh "cat $base/device/firmware_rev 2>/dev/null")
+    }
 
+    $procRaw = Invoke-AdbSh 'cat /sys/class/scsi_host/host*/proc_name 2>/dev/null'
+    $procnames = @()
+    foreach ($pn in (Get-Lines $procRaw)) {
+        $t = $pn.Trim()
+        if ($t) { $procnames += $t }
+    }
+    $procText = ($procnames -join ' ')
+    $ufsRaw = Invoke-AdbSh 'ls /sys/class/ufs 2>/dev/null'
+    $ufsPresent = -not [string]::IsNullOrWhiteSpace($ufsRaw)
+    if ($boot -match 'ufs') { $ufsPresent = $true }
+    if ($procText -match 'ufshcd|ufs') { $ufsPresent = $true }
+
+    $nvmeClass = ''
+    $nvmeRaw = Invoke-AdbSh 'ls /sys/class/nvme 2>/dev/null'
+    foreach ($nv in ($nvmeRaw -split '\s+')) {
+        $nvt = $nv.Trim()
+        if ($nvt -match '^nvme[0-9]+$') { $nvmeClass = $nvt; break }
+    }
+
+    $stype = 'other'
+    if ($pick.StartsWith('nvme')) {
+        $stype = 'nvme'
+    }
+    elseif ($pick.StartsWith('mmcblk')) {
+        if ($devtype -eq 'SD') { $stype = 'other' } else { $stype = 'emmc' }
+    }
+    elseif ($pick.StartsWith('sd')) {
+        if ($ufsPresent) { $stype = 'ufs' }
+        elseif ($rot -eq '1') { $stype = 'hdd' }
+        else { $stype = 'other' }
+    }
+    if (($boot -match 'ufshc|ufs') -and ($stype -eq 'other' -or -not $pick)) { $stype = 'ufs' }
+
+    if (-not $model -and ($stype -eq 'emmc' -or $stype -eq 'ufs')) { $model = $name }
+
+    $nand = ''
+    $mfl = $manfid.ToLowerInvariant()
+    switch ($mfl) {
+        '0x15' { $nand = 'Samsung' }
+        '15' { $nand = 'Samsung' }
+        '0x90' { $nand = 'SK Hynix' }
+        '90' { $nand = 'SK Hynix' }
+        '0x2c' { $nand = 'Micron' }
+        '2c' { $nand = 'Micron' }
+        '0x45' { $nand = 'SanDisk/Western Digital' }
+        '45' { $nand = 'SanDisk/Western Digital' }
+        '0x11' { $nand = 'Toshiba/Kioxia' }
+        '11' { $nand = 'Toshiba/Kioxia' }
+        '0x98' { $nand = 'Toshiba/Kioxia' }
+        '98' { $nand = 'Toshiba/Kioxia' }
+        '0x70' { $nand = 'Kingston' }
+        '70' { $nand = 'Kingston' }
+        '' { }
+        default { $nand = "JEDEC $manfid" }
+    }
+    if (-not $nand -and $vendor) { $nand = $vendor }
+
+    $ctrl = ''
+    if ($pick.StartsWith('nvme')) {
+        if ($nvmeClass) { $ctrl = Get-Trim (Invoke-AdbSh "cat /sys/class/nvme/$nvmeClass/model 2>/dev/null") }
+        if (-not $ctrl) { $ctrl = 'NVMe controller' }
+    }
+    elseif ($pick.StartsWith('mmcblk')) {
+        $ctrl = 'MMC/eMMC host controller'
+    }
+    else {
+        if ($procnames.Count -gt 0) { $ctrl = $procnames[0] }
+        if (-not $ctrl) {
+            if ($stype -eq 'ufs') { $ctrl = 'UFS host controller' }
+            elseif ($pick) { $ctrl = 'SCSI/SATA controller' }
+        }
+    }
+    if ($boot) {
+        if ($ctrl) { $ctrl = "$ctrl ($boot)" } else { $ctrl = $boot }
+    }
+
+    $script:StorageType = $stype
+    $script:StorageNode = $pick
+    $script:StorageModel = $model
+    $script:StorageSerial = $serial
+    $script:StorageNand = $nand
+    $script:StorageController = $ctrl
+    $script:StorageVendor = $vendor
+    $script:StorageFirmware = $fw
+}
 # ---------------------------------------------------------------------------
 # Section: Identity
 # ---------------------------------------------------------------------------
