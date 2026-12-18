@@ -17,6 +17,8 @@ param(
     [ValidateRange(5, 600)]
     [int]$StressSeconds = 30,
     [switch]$Benchmark,
+    [Alias('SkipBenchmark')]
+    [switch]$NoBenchmark,
     [Alias('o')]
     [string]$OutputDir = '',
     [Alias('s')]
@@ -30,7 +32,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '1.1.0'
+$script:AppVersion = '1.2.0'
 $script:AppName = 'droidwild'
 $script:ColorOn = $false
 $script:Adb = ''
@@ -99,6 +101,7 @@ $script:DoRamTest = $false
 $script:DoCpuTest = $false
 $script:StorageTestMB = 2048
 $script:BenchAdbFile = ''
+$script:BenchAdbPids = ''
 $script:BenchStorageScore = ''
 $script:BenchRamScore = ''
 $script:BenchCpuScore = ''
@@ -162,7 +165,11 @@ function Add-Term {
     param([string]$Term)
     $t = Get-Trim $Term
     if ($t.Length -lt 3) { return }
-    if ($t -eq 'null' -or $t -eq 'unknown' -or $t -eq 'N/A') { return }
+    $tl = $t.ToLowerInvariant()
+    $generic = @('user', 'admin', 'administrator', 'root', 'guest', 'android', 'phone', 'tablet', 'device', 'host', 'local', 'localhost', 'home', 'public', 'default', 'owner', 'system', 'unknown', 'null', 'n/a', 'na', 'test', 'temp', 'temporary', 'pc', 'computer', 'mobile', 'pixel', 'galaxy')
+    if ($generic -contains $tl) { return }
+    $model = (Get-Prop 'ro.product.model')
+    if ($model -and $tl -eq $model.ToLowerInvariant()) { return }
     foreach ($existing in $script:RedactTerms) {
         if ($existing -ceq $t) { return }
     }
@@ -277,7 +284,8 @@ Usage:
 Options:
   -Deep                Include installed third-party apps, disabled packages,
                        system app count, default launcher, accessibility
-                       services and sensor list.
+                       services and sensor list, plus storage/RAM/CPU tests and
+                       scorecard (use -NoBenchmark to skip the tests).
   -Redact              Mask serial numbers, Android ID, device name, Wi-Fi/
                        Bluetooth MAC addresses, IPv4 addresses and SSID.
   -OutputDir DIR       Write reports to DIR: .log, .json, .html and .csv.
@@ -289,6 +297,8 @@ Options:
   -StressTest          Run ONLY the CPU stress test (all cores) with score.
   -StressSeconds N     Stress-test duration in seconds (5-600, default 30).
   -Benchmark           Run storage + RAM + CPU tests and compute overall score.
+  -NoBenchmark         With -Deep, skip the storage/RAM/CPU tests (alias: -SkipBenchmark).
+                       Run only the read-only deep inspection.
   -Serial ID           Use a specific device serial (default: first connected
                        authorized device).
   -NoColor             Disable ANSI colors (also honors NO_COLOR).
@@ -367,8 +377,15 @@ function Invoke-AdbSh {
 }
 
 function Find-Adb {
+    $explicitAdb = ''
+    if ($env:DROIDWILD_ADB) {
+        $explicitAdb = [string]$env:DROIDWILD_ADB
+        if (-not (Test-Path -LiteralPath $explicitAdb -PathType Leaf)) {
+            Fail "DROIDWILD_ADB is set to '$explicitAdb', which is not an existing adb file. Fix or unset DROIDWILD_ADB."
+        }
+    }
     $candidates = @()
-    if ($env:DROIDWILD_ADB) { $candidates += $env:DROIDWILD_ADB }
+    if ($explicitAdb) { $candidates += $explicitAdb }
     $cmd = Get-Command adb -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) {
         $cmdPath = ''
@@ -431,6 +448,9 @@ function Find-Adb {
             $script:Adb = $c
             break
         }
+    }
+    if (-not $script:Adb -and $explicitAdb) {
+        Fail "DROIDWILD_ADB is set to '$explicitAdb', but that adb file could not be used."
     }
     if (-not $script:Adb) {
         # Automatic dependency bootstrap: download official Android Platform Tools.
@@ -679,15 +699,22 @@ function Collect-AndroidStorageDetails {
     $devtype = ''
     $fw = ''
     if ($pick) {
-        $base = "/sys/block/$pick"
-        $rot = Get-Trim (Invoke-AdbSh "cat $base/queue/rotational 2>/dev/null")
-        $vendor = Get-Trim (Invoke-AdbSh "cat $base/device/vendor 2>/dev/null")
-        $model = Get-Trim (Invoke-AdbSh "cat $base/device/model 2>/dev/null")
-        $name = Get-Trim (Invoke-AdbSh "cat $base/device/name 2>/dev/null")
-        $serial = Get-Trim (Invoke-AdbSh "cat $base/device/serial 2>/dev/null")
-        $manfid = Get-Trim (Invoke-AdbSh "cat $base/device/manfid 2>/dev/null")
-        $devtype = Get-Trim (Invoke-AdbSh "cat $base/device/type 2>/dev/null")
-        $fw = Get-Trim (Invoke-AdbSh "cat $base/device/firmware_rev 2>/dev/null")
+        # Single remote shell call reads all sysfs attributes (reduces adb.exe spawns).
+        $metaCmd = 'for f in queue/rotational device/vendor device/model device/name device/serial device/manfid device/type device/firmware_rev; do echo "$f=$(cat /sys/block/' + $pick + '/$f 2>/dev/null)"; done'
+        $metaRaw = Invoke-AdbSh $metaCmd
+        $meta = @{}
+        foreach ($ml in (Get-Lines $metaRaw)) {
+            $mm = [regex]::Match($ml.Trim(), '^([^=]+)=(.*)$')
+            if ($mm.Success) { $meta[$mm.Groups[1].Value.Trim()] = $mm.Groups[2].Value.Trim() }
+        }
+        $rot = if ($meta.ContainsKey('queue/rotational')) { [string]$meta['queue/rotational'] } else { '' }
+        $vendor = if ($meta.ContainsKey('device/vendor')) { [string]$meta['device/vendor'] } else { '' }
+        $model = if ($meta.ContainsKey('device/model')) { [string]$meta['device/model'] } else { '' }
+        $name = if ($meta.ContainsKey('device/name')) { [string]$meta['device/name'] } else { '' }
+        $serial = if ($meta.ContainsKey('device/serial')) { [string]$meta['device/serial'] } else { '' }
+        $manfid = if ($meta.ContainsKey('device/manfid')) { [string]$meta['device/manfid'] } else { '' }
+        $devtype = if ($meta.ContainsKey('device/type')) { [string]$meta['device/type'] } else { '' }
+        $fw = if ($meta.ContainsKey('device/firmware_rev')) { [string]$meta['device/firmware_rev'] } else { '' }
     }
 
     $procRaw = Invoke-AdbSh 'cat /sys/class/scsi_host/host*/proc_name 2>/dev/null'
@@ -1579,7 +1606,7 @@ function Build-Summary {
 # Redaction
 # ---------------------------------------------------------------------------
 function Protect-Line {
-    param([string]$Text)
+    param([string]$Text, [bool]$AllowIp = $true)
     $s = $Text
     foreach ($t in $script:RedactTerms) {
         if (-not $t) { continue }
@@ -1587,14 +1614,21 @@ function Protect-Line {
     }
     $s = [regex]::Replace($s, '\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b', '[REDACTED-UUID]')
     $s = [regex]::Replace($s, '\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b', '[REDACTED-MAC]')
-    $s = [regex]::Replace($s, '\b(?:\d{1,3}\.){3}\d{1,3}\b', '[REDACTED-IP]')
+    if ($AllowIp) {
+        $s = [regex]::Replace($s, '(?<![0-9A-Za-z._-])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9A-Za-z._-])', '[REDACTED-IP]')
+    }
+    $s = [regex]::Replace($s, '(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))(?![0-9A-Fa-f:])', '[REDACTED-IP]')
     return $s
 }
 
 function Apply-Redaction {
     if (-not $Redact) { return }
+    $script:RedactTerms = @($script:RedactTerms | Sort-Object -Property @{ Expression = { $_.Length } } -Descending)
     for ($i = 0; $i -lt $script:RecValue.Count; $i++) {
-        $script:RecValue[$i] = Protect-Line $script:RecValue[$i]
+        $allowIp = $true
+        $label = [string]$script:RecLabel[$i]
+        if ($label -match '(?i)version|firmware|revision|build|kernel|driver|model|bundle|hardware|serial|OS') { $allowIp = $false }
+        $script:RecValue[$i] = Protect-Line $script:RecValue[$i] $allowIp
     }
 }
 
@@ -1657,20 +1691,44 @@ function Get-AndroidCpuCores {
 }
 
 function Remove-BenchAdbFile {
+    if ($script:BenchAdbPids) {
+        try {
+            $pcmd = 'for p in $(cat ' + $script:BenchAdbPids + ' 2>/dev/null); do kill -9 $p 2>/dev/null; done; rm -f ' + $script:BenchAdbPids
+            Invoke-AdbSh $pcmd -TimeoutSec 10 | Out-Null
+        }
+        catch { }
+        $script:BenchAdbPids = ''
+    }
     if ($script:BenchAdbFile) {
         try { Invoke-AdbSh "rm -f $($script:BenchAdbFile)" -TimeoutSec 30 | Out-Null } catch { }
         $script:BenchAdbFile = ''
     }
 }
 
+function Get-RemoteSpanSeconds {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return -1.0 }
+    $line = ''
+    foreach ($l in (Get-Lines $Text)) {
+        $t = $l.Trim()
+        if ($t) { $line = $t }
+    }
+    $m = [regex]::Match($line, '^(\d+(?:\.\d+)?)\|(\d+(?:\.\d+)?)$')
+    if (-not $m.Success) { return -1.0 }
+    $a = [double]::Parse($m.Groups[1].Value, [System.Globalization.CultureInfo]::InvariantCulture)
+    $b = [double]::Parse($m.Groups[2].Value, [System.Globalization.CultureInfo]::InvariantCulture)
+    $d = $b - $a
+    if ($d -le 0.000001) { $d = 0.000001 }
+    return $d
+}
+
 function Invoke-AndroidHashBench {
     param([string]$Algo, [int]$Cores, [int]$PerCoreMB = 64)
-    $cmd = 'i=0; while [ $i -lt ' + $Cores + ' ]; do (dd if=/dev/zero bs=1048576 count=' + $PerCoreMB + ' 2>/dev/null | ' + $Algo + ' > /dev/null) & i=$((i+1)); done; wait'
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try { Invoke-AdbSh $cmd -TimeoutSec 300 | Out-Null } catch { }
-    $sw.Stop()
-    $sec = $sw.Elapsed.TotalSeconds
-    if ($sec -le 0.02) { return "0|$(Format-Num $sec '0.000')|$Algo" }
+    $cmd = 'read a _ < /proc/uptime; i=0; while [ $i -lt ' + $Cores + ' ]; do (dd if=/dev/zero bs=1048576 count=' + $PerCoreMB + ' 2>/dev/null | ' + $Algo + ' > /dev/null) & i=$((i+1)); done; wait; read b _ < /proc/uptime; echo "$a|$b"'
+    $out = ''
+    try { $out = Invoke-AdbSh $cmd -TimeoutSec 300 } catch { $out = '' }
+    $sec = Get-RemoteSpanSeconds $out
+    if ($sec -le 0) { return "0|0.000|$Algo" }
     $totalMb = $Cores * $PerCoreMB
     $metric = [Math]::Round(($totalMb * 1048576.0 / 1000000.0) / $sec)
     return "$metric|$(Format-Num $sec '0.000')|$Algo"
@@ -1699,16 +1757,18 @@ function Get-StorageTypeDefaultMB {
 function Invoke-AndroidOtherStorageProbe {
     $probe = "/data/local/tmp/droidwild-size-probe-$PID.bin"
     $script:BenchAdbFile = $probe
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $out = ''
+    $sizeText = ''
     try {
-        Invoke-AdbSh "dd if=/dev/zero of=$probe bs=1048576 count=64 2>/dev/null" -TimeoutSec 180 | Out-Null
-        Invoke-AdbSh 'sync' -TimeoutSec 60 | Out-Null
+        $cmd = 'read a _ < /proc/uptime; dd if=/dev/zero of=' + $probe + ' bs=1048576 count=64 2>/dev/null; sync; read b _ < /proc/uptime; echo "$a|$b"'
+        $out = Invoke-AdbSh $cmd -TimeoutSec 180
+        $sizeText = Get-Trim (Invoke-AdbSh ("wc -c < " + $probe + " 2>/dev/null") -TimeoutSec 30)
     }
     catch { }
-    $sw.Stop()
     try { Invoke-AdbSh "rm -f $probe" -TimeoutSec 30 | Out-Null } catch { }
     $script:BenchAdbFile = ''
-    $sec = [Math]::Max($sw.Elapsed.TotalSeconds, 0.001)
+    $sec = Get-RemoteSpanSeconds $out
+    if ($sizeText -ne '67108864' -or $sec -le 0) { return "0|0.000" }
     $mbs = [Math]::Round((64.0 * 1048576.0 / 1000000.0) / $sec)
     return "$mbs|$(Format-Num $sec '0.000')"
 }
@@ -1790,35 +1850,50 @@ function Invoke-StorageTest {
 
     $remotePath = "/data/local/tmp/droidwild-storage-test-$PID.bin"
     $script:BenchAdbFile = $remotePath
+    $expectedBytes = [int64]$sizeMb * 1048576
     $writeOk = $false
     $readOk = $false
     $wmbs = ''
     $rmbs = ''
 
     try {
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        Invoke-AdbSh "dd if=/dev/zero of=$remotePath bs=1048576 count=$sizeMb 2>/dev/null" -TimeoutSec 900 | Out-Null
-        Invoke-AdbSh 'sync' -TimeoutSec 120 | Out-Null
-        $sw.Stop()
-        $wsecs = Format-Num ([Math]::Max($sw.Elapsed.TotalSeconds, 0.001)) '0.000'
-        $exists = Invoke-AdbSh "test -f $remotePath && echo yes" -TimeoutSec 30
-        if ($exists -match 'yes') {
+        $wout = ''
+        $sizeText = ''
+        try {
+            $wcmd = 'read a _ < /proc/uptime; dd if=/dev/zero of=' + $remotePath + ' bs=1048576 count=' + $sizeMb + ' 2>/dev/null; sync; read b _ < /proc/uptime; echo "$a|$b"'
+            $wout = Invoke-AdbSh $wcmd -TimeoutSec 900
+            $sizeText = Get-Trim (Invoke-AdbSh ("wc -c < " + $remotePath + " 2>/dev/null") -TimeoutSec 30)
+        }
+        catch { }
+        $wsec = Get-RemoteSpanSeconds $wout
+        if ($sizeText -eq "$expectedBytes" -and $wsec -gt 0) {
             $writeOk = $true
-            $wmbs = [Math]::Round(($sizeMb * 1048576.0 / 1000000.0) / ($sw.Elapsed.TotalSeconds), 0).ToString([System.Globalization.CultureInfo]::InvariantCulture)
-            Add-Row 'Write Speed' "$wmbs MB/s ($wsecs s, dd + sync)"
+            $wsecs = Format-Num $wsec '0.000'
+            $wmbs = [Math]::Round(($expectedBytes / 1000000.0) / $wsec, 0).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+            Add-Row 'Write Speed' "$wmbs MB/s ($wsecs s, dd + sync, $sizeText bytes verified)"
         }
         else {
-            Add-Row 'Write Speed' 'Failed (could not write temp file on /data/local/tmp)'
+            $haveBytes = if ($sizeText) { $sizeText } else { '0' }
+            Add-Row 'Write Speed' "Failed (incomplete temp file on /data/local/tmp: $haveBytes of $expectedBytes bytes)"
         }
 
         if ($writeOk) {
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            Invoke-AdbSh "dd if=$remotePath of=/dev/null bs=1048576 count=$sizeMb 2>/dev/null" -TimeoutSec 900 | Out-Null
-            $sw.Stop()
-            $rsecs = Format-Num ([Math]::Max($sw.Elapsed.TotalSeconds, 0.001)) '0.000'
-            $rmbs = [Math]::Round(($sizeMb * 1048576.0 / 1000000.0) / ($sw.Elapsed.TotalSeconds), 0).ToString([System.Globalization.CultureInfo]::InvariantCulture)
-            $readOk = $true
-            Add-Row 'Read Speed' "$rmbs MB/s ($rsecs s, dd read; may include page cache)"
+            $rout = ''
+            try {
+                $rcmd = 'read a _ < /proc/uptime; dd if=' + $remotePath + ' of=/dev/null bs=1048576 count=' + $sizeMb + ' 2>/dev/null; read b _ < /proc/uptime; echo "$a|$b"'
+                $rout = Invoke-AdbSh $rcmd -TimeoutSec 900
+            }
+            catch { }
+            $rsec = Get-RemoteSpanSeconds $rout
+            if ($rsec -gt 0) {
+                $readOk = $true
+                $rsecs = Format-Num $rsec '0.000'
+                $rmbs = [Math]::Round(($expectedBytes / 1000000.0) / $rsec, 0).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+                Add-Row 'Read Speed' "$rmbs MB/s ($rsecs s, dd read; may include page cache)"
+            }
+            else {
+                Add-Row 'Read Speed' 'Failed (could not measure read time on device)'
+            }
         }
         else {
             Add-Row 'Read Speed' 'Skipped (write failed)'
@@ -1886,13 +1961,15 @@ function Invoke-RamTest {
     Add-Row 'Memory Available' $availText
     Add-Row 'Swap / ZRAM' $swapText
 
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try { Invoke-AdbSh 'dd if=/dev/zero of=/dev/null bs=1048576 count=512 2>/dev/null' -TimeoutSec 180 | Out-Null } catch { }
-    $sw.Stop()
-    $sec = [Math]::Max($sw.Elapsed.TotalSeconds, 0.0005)
-    $metric = [int][Math]::Round((512.0 * 1048576.0 / 1000000.0) / $sec)
+    $out = ''
+    try { $out = Invoke-AdbSh 'read a _ < /proc/uptime; dd if=/dev/zero of=/dev/null bs=1048576 count=512 2>/dev/null; read b _ < /proc/uptime; echo "$a|$b"' -TimeoutSec 180 } catch { $out = '' }
+    $sec = Get-RemoteSpanSeconds $out
+    $metric = 0
+    if ($sec -gt 0) {
+        $metric = [int][Math]::Round((512.0 * 1048576.0 / 1000000.0) / $sec)
+    }
     if ($metric -gt 0) {
-        Add-Row 'Memory Copy Bandwidth' "$metric MB/s (512 MiB dd zero->null proxy, host-timed)"
+        Add-Row 'Memory Copy Bandwidth' "$metric MB/s (512 MiB dd zero->null proxy, on-device timed $(Format-Num $sec '0.000')s)"
         Add-Row 'Integrity Pattern Check' 'Skipped (requires root or an on-device app; not installed per policy)'
         $score = Get-ScoreFromMetric $metric $script:RamScoreFloor $script:RamScoreCap
         $script:BenchRamMetric = "$metric"
@@ -1939,8 +2016,11 @@ function Invoke-CpuStressTest {
     $tempBeforeC = 'N/A'
     if ($tempBefore -match '^-?\d+$') { $tempBeforeC = Format-Num ([double]$tempBefore / 10.0) '0.0' }
 
-    $stressCmd = 'pids=""; i=0; while [ $i -lt ' + $cores + ' ]; do (while :; do :; done) & pids="$pids $!"; i=$((i+1)); done; sleep ' + $script:StressSeconds + '; kill $pids 2>/dev/null; wait 2>/dev/null'
+    $stressPids = "/data/local/tmp/droidwild-stress-$PID.pids"
+    $script:BenchAdbPids = $stressPids
+    $stressCmd = 'pf=' + $stressPids + '; : > $pf; trap ''for p in $(cat $pf 2>/dev/null); do kill -9 $p 2>/dev/null; done; rm -f $pf'' EXIT HUP INT TERM; i=0; while [ $i -lt ' + $cores + ' ]; do (while :; do :; done) & echo $! >> $pf; i=$((i+1)); done; sleep ' + $script:StressSeconds + '; for p in $(cat $pf 2>/dev/null); do kill -9 $p 2>/dev/null; done; rm -f $pf; trap - EXIT HUP INT TERM; wait 2>/dev/null'
     try { Invoke-AdbSh $stressCmd -TimeoutSec ($script:StressSeconds + 60) | Out-Null } catch { }
+    $script:BenchAdbPids = ''
 
     $postBatt = Invoke-AdbShell @('dumpsys', 'battery')
     $tempAfter = Get-Kv $postBatt 'temperature'
@@ -1967,7 +2047,13 @@ function Invoke-CpuStressTest {
     Add-Row 'Thermal Stability' $stability
     Add-Row 'Battery Temp Before/After' "$tempBeforeC C -> $tempAfterC C"
 
-    $score = Get-ScoreFromMetric ([double]$preMbs) $script:CpuScoreFloor $script:CpuScoreCap
+    $cpuFloor = $script:CpuScoreFloor
+    $cpuCap = $script:CpuScoreCap
+    switch ($algo) {
+        'md5sum' { $cpuFloor = 150; $cpuCap = 150000 }
+        'cksum' { $cpuFloor = 300; $cpuCap = 300000 }
+    }
+    $score = Get-ScoreFromMetric ([double]$preMbs) $cpuFloor $cpuCap
     $script:BenchCpuMetric = "$preMbs"
     $script:BenchCpuScore = "$score"
     Add-Row 'CPU Metric' "$preMbs MB/s hashed (total all-core)"
@@ -2054,7 +2140,7 @@ function Build-Text {
         if ($script:DoRamTest) { $mode += ' ram' }
         if ($script:DoCpuTest) { $mode += ' cpu' }
     }
-    elseif ($Deep) { $mode += ' + Deep + Benchmark tests' }
+    elseif ($Deep) { $mode += ' + Deep'; if (-not $NoBenchmark) { $mode += ' + Benchmark tests' } }
     if ($Redact) { $mode += ' + Redacted' }
     $devLabel = $script:Serial
     if ($Redact) { $devLabel = Protect-Line $script:Serial }
@@ -2207,7 +2293,7 @@ function Build-Html {
         if ($script:DoRamTest) { $mode += ' ram' }
         if ($script:DoCpuTest) { $mode += ' cpu' }
     }
-    elseif ($Deep) { $mode += ' + Deep + Benchmark tests' }
+    elseif ($Deep) { $mode += ' + Deep'; if (-not $NoBenchmark) { $mode += ' + Benchmark tests' } }
     if ($Redact) { $mode += ' + Redacted' }
     $devLabel = $script:Serial
     if ($Redact) { $devLabel = Protect-Line $script:Serial }
@@ -2354,7 +2440,7 @@ if ($StorageTest -or $RamTest -or $StressTest -or $Benchmark) {
     }
     $script:StressSeconds = $StressSeconds
 }
-elseif ($Deep) {
+elseif ($Deep -and -not $NoBenchmark) {
     $script:DoStorageTest = $true
     $script:DoRamTest = $true
     $script:DoCpuTest = $true
@@ -2400,15 +2486,17 @@ Collect-Hardware
 Collect-Network
 if ($Deep) {
     Collect-Deep
-    $script:DoStorageTest = $true
-    $script:DoRamTest = $true
-    $script:DoCpuTest = $true
-    try {
-        Invoke-BenchmarkSuite
-        Build-BenchmarkSummary
-    }
-    finally {
-        Remove-BenchAdbFile
+    if (-not $NoBenchmark) {
+        $script:DoStorageTest = $true
+        $script:DoRamTest = $true
+        $script:DoCpuTest = $true
+        try {
+            Invoke-BenchmarkSuite
+            Build-BenchmarkSummary
+        }
+        finally {
+            Remove-BenchAdbFile
+        }
     }
 }
 Build-Summary

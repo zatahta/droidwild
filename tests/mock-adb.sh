@@ -42,6 +42,52 @@ MOCK_STORAGE_EOF
 fi
 
 case "$sh_cmd" in
+  *"queue/rotational"*"device/vendor"*)
+    cat <<'EOF'
+queue/rotational=0
+device/vendor=SAMSUNG
+device/model=SAMSUNG UFS 3.1 128GB
+device/name=UFS
+device/serial=UFSMOCK123456
+device/manfid=0x15
+device/type=UFS
+device/firmware_rev=0001
+EOF
+    ;;
+  *"dd if=/dev/zero of=/data/local/tmp/droidwild-storage-test-"*)
+    if [[ "$sh_cmd" =~ count=([0-9]+) ]]; then
+      echo $(( ${BASH_REMATCH[1]} * 1048576 )) > "${TMPDIR:-/tmp}/droidwild-mock-storage-bytes"
+    fi
+    echo "100.000|100.050"
+    ;;
+  *"dd if=/data/local/tmp/droidwild-storage-test-"*)
+    echo "100.000|100.040"
+    ;;
+  *"dd if=/dev/zero of=/data/local/tmp/droidwild-size-probe-"*)
+    echo "100.000|100.050"
+    ;;
+  *"dd if=/dev/zero of=/dev/null "*)
+    echo "100.000|100.020"
+    ;;
+  *"sha256sum"*)
+    echo "100.000|100.400"
+    ;;
+  *"md5sum"*|*"cksum"*)
+    echo "100.000|100.200"
+    ;;
+  "wc -c < /data/local/tmp/droidwild-storage-test-"*)
+    if [[ -f "${TMPDIR:-/tmp}/droidwild-mock-storage-bytes" ]]; then
+      cat "${TMPDIR:-/tmp}/droidwild-mock-storage-bytes"
+    else
+      echo "67108864"
+    fi
+    ;;
+  "wc -c < /data/local/tmp/droidwild-size-probe-"*)
+    echo "67108864"
+    ;;
+  pf=*) exit 0 ;;
+  "for p in \$(cat /data/local/tmp/droidwild-stress-"*) exit 0 ;;
+  "rm -f /data/local/tmp/droidwild-stress-"*) exit 0 ;;
   "getprop")
     cat <<'EOF'
 [ro.product.manufacturer]: [Google]

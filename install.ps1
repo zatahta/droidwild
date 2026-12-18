@@ -79,7 +79,8 @@ $srcCmd = if ($srcDir) { Join-Path $srcDir 'dw.cmd' } else { $null }
 
 if ($Uninstall) {
     $current = Get-UserPath
-    $parts = @($current -split ';' | Where-Object { $_ -and ($_ -ne $InstallDir) })
+    $normInstall = $InstallDir.TrimEnd('\')
+    $parts = @($current -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ine $normInstall) })
     Set-UserPath -Value ($parts -join ';')
     if (Test-Path -LiteralPath $InstallDir) {
         Remove-Item -LiteralPath $InstallDir -Recurse -Force

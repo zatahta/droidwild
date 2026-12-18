@@ -8,8 +8,9 @@
 # License: MIT
 
 emulate -L zsh
+zmodload zsh/datetime 2>/dev/null
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 APP_NAME="droidwild"
 
 # ---------------------------------------------------------------------------
@@ -17,6 +18,7 @@ APP_NAME="droidwild"
 # ---------------------------------------------------------------------------
 REDACT=0
 DEEP=0
+NO_BENCHMARK=0
 BENCH_MODE=0
 DO_STORAGE_TEST=0
 DO_RAM_TEST=0
@@ -39,8 +41,17 @@ typeset -A SECTION_SEEN
 CUR_SEC=""
 typeset -a REC_SEC REC_KIND REC_LABEL REC_VALUE
 
-# Redaction terms
+# Redaction terms and generic factory/default names that must not be masked
 typeset -a REDACT_TERMS
+typeset -a REDACT_GENERIC_TERMS
+REDACT_GENERIC_TERMS=(
+  user admin administrator root guest android phone tablet device host local
+  localhost home public default owner system unknown null n/a na test temp
+  temporary pc computer mobile samsung galaxy pixel xiaomi redmi oneplus oppo
+  vivo motorola google nexus
+  "pixel 7" "pixel 8" "pixel 9" "galaxy s20" "galaxy s21" "galaxy s22"
+  "galaxy s23" "galaxy s24" "galaxy s25" "android device"
+)
 
 # Collected data caches
 PROPS=""
@@ -81,6 +92,7 @@ SUMMARY_WARNINGS=0
 SUMMARY_FINDINGS=()
 DEVICE_NOTE=""
 BENCH_ADB_FILE=""
+BENCH_ADB_PIDS=""
 ADB_DOWNLOAD_TMP=""
 BENCH_STORAGE_SCORE=""
 BENCH_RAM_SCORE=""
@@ -135,15 +147,39 @@ sanitize_device_tag() {
 }
 
 add_term() {
-  local t="$1"
+  local t="$1" tl existing g
   t="$(trim "$t")"
   [[ ${#t} -ge 3 ]] || return 0
-  [[ "$t" == "null" || "$t" == "unknown" || "$t" == "N/A" ]] && return 0
-  local existing
+  tl="${t:l}"
+  for g in "${REDACT_GENERIC_TERMS[@]}"; do
+    [[ "$tl" == "$g" ]] && return 0
+  done
+  # Never mask the hardware model label when the Android device name is
+  # still the factory model name (for example "Pixel 7").
+  local mdl
+  mdl="$(prop ro.product.model 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+  if [[ -n "$mdl" && "$tl" == "$mdl" ]]; then
+    return 0
+  fi
   for existing in "${REDACT_TERMS[@]}"; do
     [[ "$existing" == "$t" ]] && return 0
   done
   REDACT_TERMS+=("$t")
+}
+
+sort_redaction_terms() {
+  local i j n t
+  n=${#REDACT_TERMS[@]}
+  (( n > 1 )) || return 0
+  for (( i = 2; i <= n; i++ )); do
+    t="${REDACT_TERMS[$i]}"
+    j=$(( i - 1 ))
+    while (( j >= 1 )) && (( ${#REDACT_TERMS[$j]} < ${#t} )); do
+      REDACT_TERMS[$(( j + 1 ))]="${REDACT_TERMS[$j]}"
+      (( j-- ))
+    done
+    REDACT_TERMS[$(( j + 1 ))]="$t"
+  done
 }
 
 kv_get() {
@@ -253,14 +289,18 @@ Usage:
 Options:
   --deep              Include installed third-party apps, disabled packages,
                       system app count, default launcher, accessibility
-                      services and sensor list.
+                      services and sensor list, plus the storage, RAM and CPU
+                      tests and scorecard (use --no-benchmark to skip tests).
+  --no-benchmark      With --deep, skip the storage/RAM/CPU tests and only run
+                      the read-only deep inspection.
   --redact            Mask serial numbers, Android ID, device name, Wi-Fi/Bluetooth
-                      MAC addresses, IPv4 addresses and SSID identifiers.
+                      MAC addresses, IP addresses and SSID identifiers.
   -o, --output DIR    Write reports to DIR: .log, .json, .html and .csv.
   -s, --serial ID     Use a specific device serial (default: first connected
                       authorized device).
   --storage-test      Run ONLY an auto-sized temp-file storage speed test.
   --storage-size SIZE Storage test size override (e.g. 2G, 2048M or 2048).
+                      G multiplies by 1024 (2G = 2048 MiB).
                       Default: auto by storage type (HDD 256M, eMMC 1G,
                       UFS 3G, NVMe 5G; other types probe speed and scale).
   --ram-test          Run ONLY the RAM check (capacity/pressure/bandwidth).
@@ -285,9 +325,12 @@ Examples:
   droidwild.zsh --output ~/Desktop/android-report
   droidwild.zsh --serial R58M123456A
 
-Read-only by design: no settings are changed, nothing is installed, no files
-on the phone are read or written. droidwild only uses the network to
-automatically download Android Platform Tools (adb) if missing; no telemetry.
+Audit mode is read-only: no settings are changed, nothing is installed, and no
+personal files are read or written. Benchmark modes (--storage-test, --ram-test,
+--stress-test, --benchmark, and --deep unless --no-benchmark is given) create a
+temporary file under /data/local/tmp and run CPU load; the file is deleted on
+exit. droidwild only uses the network to automatically download Android Platform
+Tools (adb) if missing; no telemetry.
 EOF
 }
 
@@ -295,6 +338,7 @@ parse_args() {
   while (( $# )); do
     case "$1" in
       --deep) DEEP=1 ;;
+      --no-benchmark) NO_BENCHMARK=1 ;;
       --redact) REDACT=1 ;;
       -o|--output)
         shift
@@ -363,11 +407,14 @@ parse_args() {
   if [[ "$STORAGE_TEST_MB" == [Aa][Uu][Tt][Oo] ]]; then
     STORAGE_TEST_MB="auto"
   else
+    local _size_mult=1
     case "$STORAGE_TEST_MB" in
-      *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}" ;;
+      *[Gg]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Gg]}"; _size_mult=1024 ;;
       *[Mm]) STORAGE_TEST_MB="${STORAGE_TEST_MB%[Mm]}" ;;
     esac
     [[ "$STORAGE_TEST_MB" == <-> ]] || die "--storage-size must be auto or look like 2G, 2048M or 2048 (MiB)"
+    (( ${#STORAGE_TEST_MB} <= 7 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
+    (( STORAGE_TEST_MB = STORAGE_TEST_MB * _size_mult ))
     (( STORAGE_TEST_MB >= 64 && STORAGE_TEST_MB <= 16384 )) || die "--storage-size must be between 64 MiB and 16384 MiB"
   fi
 
@@ -419,6 +466,9 @@ auto_download_adb() {
 find_adb() {
   local bundled_adb="${XDG_DATA_HOME:-$HOME/.local/share}/droidwild/platform-tools/adb"
   if [[ -n "${DROIDWILD_ADB:-}" ]]; then
+    if [[ ! -f "$DROIDWILD_ADB" || ! -x "$DROIDWILD_ADB" ]]; then
+      die "DROIDWILD_ADB is set to '$DROIDWILD_ADB', which is not an executable adb file. Fix or unset DROIDWILD_ADB."
+    fi
     ADB="$DROIDWILD_ADB"
   elif have adb; then
     ADB="$(command -v adb)"
@@ -468,6 +518,10 @@ adb_capture() {
 }
 
 cleanup() {
+  if [[ -n "${BENCH_ADB_PIDS:-}" ]]; then
+    adb_capture_to 10 -s "$SERIAL" shell "for p in \$(cat $BENCH_ADB_PIDS 2>/dev/null); do kill -9 \$p 2>/dev/null; done; rm -f $BENCH_ADB_PIDS" >/dev/null 2>&1 || true
+    BENCH_ADB_PIDS=""
+  fi
   if [[ -n "${BENCH_ADB_FILE:-}" ]]; then
     adb_capture_to 30 -s "$SERIAL" shell "rm -f $BENCH_ADB_FILE" >/dev/null 2>&1 || true
     BENCH_ADB_FILE=""
@@ -1501,24 +1555,34 @@ build_summary() {
 # Redaction
 # ---------------------------------------------------------------------------
 redact_line() {
-  local s="$1" t
+  local s="$1" allow_ip="${2:-1}" t
   for t in "${REDACT_TERMS[@]}"; do
     [[ -n "$t" ]] || continue
     s="${s//"$t"/[REDACTED]}"
   done
-  s="$(printf '%s' "$s" | perl -0777 -pe '
+  s="$(printf '%s' "$s" | ALLOW_IP="$allow_ip" perl -0777 -pe '
     s/\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b/[REDACTED-UUID]/g;
     s/\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/[REDACTED-MAC]/g;
-    s/\b(?:\d{1,3}\.){3}\d{1,3}\b/[REDACTED-IP]/g;
+    if (($ENV{ALLOW_IP}//"1") eq "1") {
+      s/(?<![0-9A-Za-z._-])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9A-Za-z._-])/[REDACTED-IP]/g;
+    }
+    s/(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))(?![0-9A-Fa-f:])/[REDACTED-IP]/g;
   ' 2>/dev/null)"
   print -r -- "$s"
 }
 
 apply_redaction() {
   (( REDACT )) || return 0
-  local i
+  sort_redaction_terms
+  local i label allow_ip
   for (( i = 1; i <= ${#REC_VALUE[@]}; i++ )); do
-    REC_VALUE[$i]="$(redact_line "${REC_VALUE[$i]}")"
+    label="${REC_LABEL[$i]:-}"
+    allow_ip=1
+    case "$label" in
+      *Version*|*version*|*Firmware*|*firmware*|*Revision*|*Build*|*build*|*Kernel*|*Driver*|*Model*|*Bundle*|*Hardware*|*Serial*|*OS*)
+        allow_ip=0 ;;
+    esac
+    REC_VALUE[$i]="$(redact_line "${REC_VALUE[$i]}" "$allow_ip")"
   done
 }
 
@@ -1548,7 +1612,10 @@ _build_text() {
     (( DO_RAM_TEST )) && mode+=" ram"
     (( DO_CPU_TEST )) && mode+=" cpu"
   else
-    (( DEEP )) && mode+=" + Deep + Benchmark tests"
+    if (( DEEP )); then
+      mode+=" + Deep"
+      (( NO_BENCHMARK )) || mode+=" + Benchmark tests"
+    fi
   fi
   (( REDACT )) && mode+=" + Redacted"
   (( REDACT )) && dev_label="$(redact_line "$SERIAL")"
@@ -1700,7 +1767,10 @@ _build_html() {
     (( DO_RAM_TEST )) && mode+=" ram"
     (( DO_CPU_TEST )) && mode+=" cpu"
   else
-    (( DEEP )) && mode+=" + Deep + Benchmark tests"
+    if (( DEEP )); then
+      mode+=" + Deep"
+      (( NO_BENCHMARK )) || mode+=" + Benchmark tests"
+    fi
   fi
   (( REDACT )) && mode+=" + Redacted"
   (( REDACT )) && dev_label="$(redact_line "$SERIAL")"
@@ -1780,7 +1850,22 @@ EOF
 # Benchmark / test suite (--storage-test, --ram-test, --stress-test, --benchmark)
 # ---------------------------------------------------------------------------
 bench_time_sec() {
-  perl -MTime::HiRes=time -e 'printf "%.3f", time()' 2>/dev/null || date +%s
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    printf '%s\n' "$EPOCHREALTIME"
+  else
+    date +%s
+  fi
+}
+
+remote_span_secs() {
+  local span="$1" a b
+  a="${span%%|*}"
+  b="${span#*|}"
+  if [[ "$a" == <->.<-> && "$b" == <->.<-> ]]; then
+    awk -v a="$a" -v b="$b" 'BEGIN { d = b - a; if (d <= 0.000001) d = 0.000001; printf "%.4f", d }'
+    return 0
+  fi
+  return 1
 }
 
 score_from_metric() {
@@ -1832,15 +1917,18 @@ android_cpu_cores() {
 probe_android_other_storage() {
   local probe="/data/local/tmp/droidwild-size-probe-$$.bin"
   BENCH_ADB_FILE="$probe"
-  local t0 t1 secs mbs
-  t0="$(bench_time_sec)"
-  adb_capture_to 180 -s "$SERIAL" shell "dd if=/dev/zero of=$probe bs=1048576 count=64 2>/dev/null" >/dev/null 2>&1
-  adb_capture_to 60 -s "$SERIAL" shell "sync" >/dev/null 2>&1
-  t1="$(bench_time_sec)"
+  local out span bytes secs mbs=0
+  out="$(adb_capture_to 180 -s "$SERIAL" shell "read a _ < /proc/uptime; dd if=/dev/zero of=$probe bs=1048576 count=64 2>/dev/null; sync; read b _ < /proc/uptime; echo \"\$a|\$b\"")"
+  bytes="$(adb_capture_to 30 -s "$SERIAL" shell "wc -c < $probe 2>/dev/null" | tr -d '[:space:]')"
   adb_capture_to 30 -s "$SERIAL" shell "rm -f $probe" >/dev/null 2>&1 || true
   BENCH_ADB_FILE=""
-  secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0.001) d=0.001; printf "%.3f", d }')"
-  mbs="$(awk -v s="$secs" 'BEGIN { printf "%.0f", (64.0 * 1048576.0 / 1000000.0) / s }')"
+  span="$(printf '%s\n' "$out" | tail -1)"
+  if [[ "$bytes" == "67108864" ]] && secs="$(remote_span_secs "$span")"; then
+    mbs="$(awk -v s="$secs" 'BEGIN { printf "%.0f", (64.0 * 1048576.0 / 1000000.0) / s }')"
+  else
+    mbs=0
+    secs=0
+  fi
   print -r -- "${mbs}|${secs}"
 }
 
@@ -1914,31 +2002,35 @@ run_storage_test() {
 
   local remote_path="/data/local/tmp/droidwild-storage-test-$$.bin"
   BENCH_ADB_FILE="$remote_path"
-  local t0 t1 wsecs wmbs rsecs rmbs exists
+  local expected_bytes=$(( size_mb * 1048576 ))
+  local wout rout wspan rspan bytes wsecs wmbs rsecs rmbs
   local write_ok=0 read_ok=0
 
-  t0="$(bench_time_sec)"
-  adb_capture_to 900 -s "$SERIAL" shell "dd if=/dev/zero of=$remote_path bs=1048576 count=$size_mb 2>/dev/null" >/dev/null 2>&1
-  adb_capture_to 120 -s "$SERIAL" shell "sync" >/dev/null 2>&1
-  t1="$(bench_time_sec)"
-  wsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
-  exists="$(adb_capture_to 30 -s "$SERIAL" shell "test -f $remote_path && echo yes")"
-  if [[ "$exists" == *yes* ]]; then
+  wout="$(adb_capture_to 900 -s "$SERIAL" shell "read a _ < /proc/uptime; dd if=/dev/zero of=$remote_path bs=1048576 count=$size_mb 2>/dev/null; sync; read b _ < /proc/uptime; echo \"\$a|\$b\"")"
+  bytes="$(adb_capture_to 30 -s "$SERIAL" shell "wc -c < $remote_path 2>/dev/null" | tr -d '[:space:]')"
+  wspan="$(printf '%s\n' "$wout" | tail -1)"
+  if [[ "$bytes" == "$expected_bytes" ]] && wsecs="$(remote_span_secs "$wspan")"; then
     write_ok=1
-    wmbs="$(awk -v mb="$size_mb" -v s="$wsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
-    row "Write Speed" "${wmbs} MB/s (${wsecs} s, dd + sync)"
+    wmbs="$(awk -v b="$bytes" -v s="$wsecs" 'BEGIN { printf "%.0f", (b / 1000000.0) / s }')"
+    row "Write Speed" "${wmbs} MB/s (${wsecs} s, dd + sync, ${bytes} bytes verified)"
   else
-    row "Write Speed" "Failed (could not write temp file on /data/local/tmp)"
+    wsecs="N/A"
+    wmbs=""
+    row "Write Speed" "Failed (incomplete temp file on /data/local/tmp: ${bytes:-0} of ${expected_bytes} bytes)"
   fi
 
   if (( write_ok )); then
-    t0="$(bench_time_sec)"
-    adb_capture_to 900 -s "$SERIAL" shell "dd if=$remote_path of=/dev/null bs=1048576 count=$size_mb 2>/dev/null" >/dev/null 2>&1
-    t1="$(bench_time_sec)"
-    rsecs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0) d=0.001; printf "%.3f", d }')"
-    rmbs="$(awk -v mb="$size_mb" -v s="$rsecs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
-    read_ok=1
-    row "Read Speed" "${rmbs} MB/s (${rsecs} s, dd read; may include page cache)"
+    rout="$(adb_capture_to 900 -s "$SERIAL" shell "read a _ < /proc/uptime; dd if=$remote_path of=/dev/null bs=1048576 count=$size_mb 2>/dev/null; read b _ < /proc/uptime; echo \"\$a|\$b\"")"
+    rspan="$(printf '%s\n' "$rout" | tail -1)"
+    if rsecs="$(remote_span_secs "$rspan")"; then
+      rmbs="$(awk -v b="$expected_bytes" -v s="$rsecs" 'BEGIN { printf "%.0f", (b / 1000000.0) / s }')"
+      read_ok=1
+      row "Read Speed" "${rmbs} MB/s (${rsecs} s, dd read; may include page cache)"
+    else
+      rsecs="N/A"
+      rmbs=""
+      row "Read Speed" "Failed (could not measure read time on device)"
+    fi
   else
     row "Read Speed" "Skipped (write failed)"
   fi
@@ -1993,15 +2085,17 @@ run_ram_test() {
   row "Memory Available" "${mem_avail_kb:+$(awk -v a="$mem_avail_kb" 'BEGIN { printf "%.1f GB", a/1048576 }')}"
   row "Swap / ZRAM" "$swap_text"
 
-  local t0 t1 secs metric=0
-  t0="$(bench_time_sec)"
-  adb_capture_to 180 -s "$SERIAL" shell "dd if=/dev/zero of=/dev/null bs=1048576 count=512 2>/dev/null" >/dev/null 2>&1
-  t1="$(bench_time_sec)"
-  secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; if (d <= 0.0005) d=0.0005; printf "%.3f", d }')"
-  metric="$(awk -v s="$secs" 'BEGIN { printf "%.0f", (512.0 * 1048576.0 / 1000000.0) / s }')"
+  local out span secs="" metric=0
+  out="$(adb_capture_to 180 -s "$SERIAL" shell "read a _ < /proc/uptime; dd if=/dev/zero of=/dev/null bs=1048576 count=512 2>/dev/null; read b _ < /proc/uptime; echo \"\$a|\$b\"")"
+  span="$(printf '%s\n' "$out" | tail -1)"
+  if secs="$(remote_span_secs "$span")"; then
+    metric="$(awk -v s="$secs" 'BEGIN { printf "%.0f", (512.0 * 1048576.0 / 1000000.0) / s }')"
+  else
+    metric=0
+  fi
 
   if [[ "$metric" == <-> && "$metric" -gt 0 ]]; then
-    row "Memory Copy Bandwidth" "${metric} MB/s (512 MiB dd zero->null proxy, host-timed)"
+    row "Memory Copy Bandwidth" "${metric} MB/s (512 MiB dd zero->null proxy, on-device timed ${secs}s)"
     row "Integrity Pattern Check" "Skipped (requires root or an on-device app; not installed per policy)"
     local score
     score="$(score_from_metric "$metric" "$RAM_SCORE_FLOOR" "$RAM_SCORE_CAP")"
@@ -2021,14 +2115,16 @@ run_ram_test() {
 
 android_hash_bench() {
   local algo="$1" cores="$2" per_mb=64
-  local cmd="i=0; while [ \$i -lt $cores ]; do (dd if=/dev/zero bs=1048576 count=$per_mb 2>/dev/null | $algo > /dev/null) & i=\$((i+1)); done; wait"
-  local t0 t1 secs total_mb metric
-  t0="$(bench_time_sec)"
-  adb_capture_to 300 -s "$SERIAL" shell "$cmd" >/dev/null 2>&1
-  t1="$(bench_time_sec)"
-  secs="$(awk -v a="$t0" -v b="$t1" 'BEGIN { d=b-a; printf "%.3f", d }')"
+  local cmd="read a _ < /proc/uptime; i=0; while [ \$i -lt $cores ]; do (dd if=/dev/zero bs=1048576 count=$per_mb 2>/dev/null | $algo > /dev/null) & i=\$((i+1)); done; wait; read b _ < /proc/uptime; echo \"\$a|\$b\""
+  local out span secs="" total_mb metric=0
+  out="$(adb_capture_to 300 -s "$SERIAL" shell "$cmd")"
+  span="$(printf '%s\n' "$out" | tail -1)"
   total_mb=$(( cores * per_mb ))
-  metric="$(awk -v mb="$total_mb" -v s="$secs" 'BEGIN { if (s <= 0.02) { print 0; exit } printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
+  if secs="$(remote_span_secs "$span")"; then
+    metric="$(awk -v mb="$total_mb" -v s="$secs" 'BEGIN { printf "%.0f", (mb * 1048576.0 / 1000000.0) / s }')"
+  else
+    metric=0
+  fi
   print -r -- "${metric}|${secs}|${algo}"
 }
 
@@ -2063,8 +2159,11 @@ run_cpu_stress_test() {
     temp_before_c="$(awk -v t="$temp_before" 'BEGIN { printf "%.1f", t / 10 }')"
   fi
 
-  local stress_cmd="pids=''; i=0; while [ \$i -lt $cores ]; do (while :; do :; done) & pids=\"\$pids \$!\"; i=\$((i+1)); done; sleep $STRESS_SECONDS; kill \$pids 2>/dev/null; wait 2>/dev/null"
+  local stress_pids="/data/local/tmp/droidwild-stress-$$.pids"
+  BENCH_ADB_PIDS="$stress_pids"
+  local stress_cmd="pf=$stress_pids; : > \$pf; trap 'for p in \$(cat \$pf 2>/dev/null); do kill -9 \$p 2>/dev/null; done; rm -f \$pf' EXIT HUP INT TERM; i=0; while [ \$i -lt $cores ]; do (while :; do :; done) & echo \$! >> \$pf; i=\$((i+1)); done; sleep $STRESS_SECONDS; for p in \$(cat \$pf 2>/dev/null); do kill -9 \$p 2>/dev/null; done; rm -f \$pf; trap - EXIT HUP INT TERM; wait 2>/dev/null"
   adb_capture_to $(( STRESS_SECONDS + 60 )) -s "$SERIAL" shell "$stress_cmd" >/dev/null 2>&1 || true
+  BENCH_ADB_PIDS=""
 
   local post_batt
   post_batt="$(adb_shell dumpsys battery)"
@@ -2098,8 +2197,12 @@ run_cpu_stress_test() {
   row "Thermal Stability" "$stability"
   row "Battery Temp Before/After" "${temp_before_c} C -> ${temp_after_c} C"
 
-  local score
-  score="$(score_from_metric "$pre_mbs" "$CPU_SCORE_FLOOR" "$CPU_SCORE_CAP")"
+  local score cpu_floor="$CPU_SCORE_FLOOR" cpu_cap="$CPU_SCORE_CAP"
+  case "$algo" in
+    md5sum) cpu_floor=150; cpu_cap=150000 ;;
+    cksum) cpu_floor=300; cpu_cap=300000 ;;
+  esac
+  score="$(score_from_metric "$pre_mbs" "$cpu_floor" "$cpu_cap")"
   BENCH_CPU_METRIC="$pre_mbs"
   BENCH_CPU_SCORE="$score"
   row "CPU Metric" "${pre_mbs} MB/s hashed (total all-core)"
@@ -2252,11 +2355,13 @@ main() {
   collect_network
   if (( DEEP )); then
     collect_deep
-    DO_STORAGE_TEST=1
-    DO_RAM_TEST=1
-    DO_CPU_TEST=1
-    run_benchmark_suite
-    build_benchmark_summary
+    if (( ! NO_BENCHMARK )); then
+      DO_STORAGE_TEST=1
+      DO_RAM_TEST=1
+      DO_CPU_TEST=1
+      run_benchmark_suite
+      build_benchmark_summary
+    fi
   fi
   build_summary
 

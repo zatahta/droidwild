@@ -94,12 +94,13 @@ If `adb` is missing, **droidwild downloads Android Platform Tools automatically*
 
 | Option | What it does |
 |---|---|
-| `--deep` | Adds apps, disabled packages, system package count, default launcher, accessibility services and sensors **plus** the auto-sized storage speed test, RAM test, CPU stress test, drive details and benchmark scorecard. |
-| `--redact` | Masks serial, Android ID, device name, hostname, Wi-Fi/Bluetooth MACs, IPv4 addresses, SSID and UUIDs. |
+| `--deep` | Adds apps, disabled packages, system package count, default launcher, accessibility services and sensors **plus** the auto-sized storage speed test, RAM test, CPU stress test, drive details and benchmark scorecard (use `--no-benchmark` to skip tests and keep the deep check read-only). |
+| `--no-benchmark` | With `--deep`, skips the storage, RAM and CPU tests; runs only the read-only deep inspection. |
+| `--redact` | Masks serial, Android ID, device name, hostname, Wi-Fi/Bluetooth MACs, IPv4/IPv6 addresses, SSID and UUIDs (longest-first; generic factory names are preserved). |
 | `-o DIR`, `--output DIR` | Writes `<DeviceName>_YYYYMMDD-HHMMSS.{log,json,html,csv}` into `DIR` (e.g. `Zobaers-S20_20261215-200147.log`; uses the phone's Device Name setting, sanitized for filenames; `REDACTED` when `--redact` is set). |
 | `-s ID`, `--serial ID` | Use a specific device serial instead of the first connected authorized device. |
 | `--storage-test` | Test-only mode: auto-sized temp-file storage speed test (write+sync, read) with storage score. |
-| `--storage-size SIZE` | Optional storage test size override: e.g. `2G`, `2048M` or `2048` (64-16384 MiB). Default is auto by storage type. |
+| `--storage-size SIZE` | Optional storage test size override: e.g. `2G`, `2048M` or `2048` (64-16384 MiB; `G` multiplies by 1024, so `2G` = 2048 MiB). Default is auto by storage type. |
 | `--ram-test` | Test-only mode: RAM capacity/available/swap, memory copy bandwidth proxy and RAM score. |
 | `--stress-test` | Test-only mode: all-core CPU stress test + hash throughput before/after + CPU score. |
 | `--stress-seconds N` | Stress duration in seconds (5-600, default 30). |
@@ -113,6 +114,7 @@ If `adb` is missing, **droidwild downloads Android Platform Tools automatically*
 | Option | What it does |
 |---|---|
 | `-Deep` | Same as `--deep`, including storage, RAM and CPU tests, drive details plus the scorecard. |
+| `-NoBenchmark` / `-SkipBenchmark` | With `-Deep`, skips storage/RAM/CPU tests and runs only the read-only deep inspection. |
 | `-Redact` | Same as `--redact`. |
 | `-OutputDir DIR` | Same as `--output DIR`. |
 | `-Serial ID` | Same as `--serial ID`. |
@@ -174,7 +176,8 @@ Other useful checks to learn more about hardware condition: `dw --deep` (bootloa
 ## What is read-only / privacy
 
 - **Audit mode is read-only.** droidwild never runs install, push, pull, settings changes, reboots or wipes.
-- **Benchmark modes are opt-in:** `--storage-test` / `--benchmark` temporarily write a test file in `/data/local/tmp` (default 2 GiB) and delete it on exit/interrupt; `--stress-test` runs CPU busy loops for the chosen duration (heats the device); RAM integrity testing and GPU stress are skipped without root/app installation.
+- **Benchmark modes are opt-in:** `--storage-test` / `--benchmark` (and `--deep` unless `--no-benchmark` is given) temporarily write an auto-sized test file in `/data/local/tmp` (256 MiB-5 GiB by detected storage type), verify its size, and delete it on exit/interrupt. `--stress-test` runs CPU busy loops for the chosen duration (heats the device) with trap/pidfile cleanup on interrupt; RAM integrity testing and GPU stress are skipped without root/app installation.
+- `DROIDWILD_ADB` must point to an existing executable adb; an invalid value fails fast instead of silently triggering a download.
 - **No personal files or messages are read.** Only system properties, `dumpsys` service state, package lists, storage stats and `/proc` counters.
 - **No telemetry.** The only network access is the one-time automatic download of Android Platform Tools (`adb`) from Google's official URL when `adb` is missing; the audit itself makes no network requests. ADB communicates with the connected device over USB or your local network if you set up wireless ADB.
 - **Sensitive IDs not queried:** IMEI/MEID, phone number, Google account, SMS/call logs, contacts, app data. Android restricts IMEI to privileged/system apps anyway.
@@ -201,7 +204,7 @@ Other useful checks to learn more about hardware condition: `dw --deep` (bootloa
 
 ## Testing status
 
-- Verified offline with the mock ADB fixture on macOS (zsh and PowerShell 7.7.1): full, deep, redacted runs, ASCII checks, JSON/CSV/HTML validation and zero redaction leaks.
+- Verified offline with the mock ADB fixture on macOS (zsh and PowerShell 7.7.1): full, deep, deep `--no-benchmark`, redacted and benchmark runs, byte-size verification, ASCII checks, JSON/CSV/HTML validation and zero redaction leaks.
 - **Verified live on a connected Samsung device** (Android 16, API 36, reported model SM-S918B, 8-core SM8250, 4000 mAh design battery): full `dw --deep` run completed, reports exported (`.log/.json/.html/.csv`), and `--redact` leak checks passed (serial, Android ID, device name, SSID, Wi-Fi/Bluetooth MACs, IPs masked).
 - OEM ROMs vary; fields that an OEM build does not expose to shell users show `N/A` rather than guessed values.
 - Benchmark modes verified with the mock ADB fixture (zsh + PowerShell): storage temp-file cleanup, RAM bandwidth proxy, CPU stress/throttling path, scorecard and redacted exports; live Samsung benchmark calibration/verification is pending reconnecting the phone.

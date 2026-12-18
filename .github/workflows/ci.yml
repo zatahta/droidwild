@@ -52,11 +52,12 @@ jobs:
         run: |
           export DROIDWILD_ADB="$PWD/tests/mock-adb.sh"
           "$RUNNER_TEMP/bin/dw" --deep --no-color --output out-zsh
+          ./droidwild.zsh --deep --no-benchmark --no-color --output out-zsh-nobench
           ./droidwild.zsh --deep --redact --no-color --output out-zsh-redact
           ./droidwild.zsh --benchmark --storage-size 64 --stress-seconds 5 --no-color --output out-zsh-bench
           python3 - <<'PY'
           import glob, json, csv
-          for pattern in ("out-zsh/*.json", "out-zsh-redact/*.json", "out-zsh-bench/*.json"):
+          for pattern in ("out-zsh/*.json", "out-zsh-nobench/*.json", "out-zsh-redact/*.json", "out-zsh-bench/*.json"):
               files = glob.glob(pattern)
               assert files, f"missing JSON for {pattern}"
               d = json.load(open(files[0]))
@@ -79,6 +80,7 @@ jobs:
         run: |
           $env:DROIDWILD_ADB = (Join-Path $PWD "tests/mock-adb.sh")
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -NoColor -OutputDir out-ps
+          pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -NoBenchmark -NoColor -OutputDir out-ps-nobench
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Deep -Redact -NoColor -OutputDir out-ps-redact
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -Benchmark -StorageSize 64 -StressSeconds 5 -NoColor -OutputDir out-ps-bench
 
@@ -86,7 +88,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import glob, json
-          for pattern in ("out-ps/*.json", "out-ps-redact/*.json", "out-ps-bench/*.json"):
+          for pattern in ("out-ps/*.json", "out-ps-nobench/*.json", "out-ps-redact/*.json", "out-ps-bench/*.json"):
               files = glob.glob(pattern)
               assert files, f"missing JSON for {pattern}"
               d = json.load(open(files[0]))
@@ -108,8 +110,10 @@ jobs:
           name: droidwild-mock-reports
           path: |
             out-zsh/
+            out-zsh-nobench/
             out-zsh-redact/
             out-ps/
+            out-ps-nobench/
             out-ps-redact/
             out-zsh-bench/
             out-ps-bench/
