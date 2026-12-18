@@ -1,16 +1,18 @@
 #!/usr/bin/env zsh
-# droidwild - read-only Android device audit and diagnostics over ADB.
+# droidwild - Android device audit and diagnostics over ADB (audit mode read-only).
 # Built to check new, used and refurbished Android phones/tablets from
 # a macOS or Linux host (Windows counterpart: droidwild.ps1).
 #
-# Pure zsh, no dependencies beyond adb (Android Platform Tools).
+# Pure zsh + Android Platform Tools (adb). Uses system perl (standard on
+# macOS/Linux, checked at startup) for JSON/HTML escaping, redaction and
+# command timeouts.
 #
 # License: MIT
 
 emulate -L zsh
 zmodload zsh/datetime 2>/dev/null
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 APP_NAME="droidwild"
 
 # ---------------------------------------------------------------------------
@@ -51,6 +53,10 @@ REDACT_GENERIC_TERMS=(
   vivo motorola google nexus
   "pixel 7" "pixel 8" "pixel 9" "galaxy s20" "galaxy s21" "galaxy s22"
   "galaxy s23" "galaxy s24" "galaxy s25" "android device"
+  warning critical info ok data summary verdict finding findings metadata
+  error errors benchmark storage stage stage1 stage2 stage3 stage4 extra all
+  true false none enabled disabled yes no pass fail passed failed health status
+  detail details json html csv log
 )
 
 # Collected data caches
@@ -279,7 +285,7 @@ raw() {
 # ---------------------------------------------------------------------------
 usage() {
   cat <<'EOF'
-droidwild - read-only Android audit, hardware inventory, diagnostics and
+droidwild - Android audit, hardware inventory, diagnostics and
 security check over ADB, built to check new, used and refurbished Android
 phones and tablets from macOS or Linux.
 
@@ -314,6 +320,8 @@ Options:
 
 Requirements:
   - adb (Android Platform Tools) on PATH, or set DROIDWILD_ADB to its path.
+  - perl (standard on macOS/Linux; used for JSON/HTML escaping, redaction
+    and ADB command timeouts; checked at startup).
   - Android device connected over USB (or wireless ADB after `adb connect`)
     with USB debugging enabled and the RSA key authorized.
   - No root required; values Android does not expose to shell users are shown
@@ -440,7 +448,7 @@ auto_download_adb() {
     die "adb not found and could not create $data_dir for automatic download. Set DROIDWILD_ADB=/path/to/adb."
   fi
   zip_url="https://dl.google.com/android/repository/platform-tools-latest-${os_name}.zip"
-  ADB_DOWNLOAD_TMP="${TMPDIR:-/tmp}/droidwild-platform-tools-$$.zip"
+  ADB_DOWNLOAD_TMP="$(mktemp "${TMPDIR:-/tmp}/droidwild-platform-tools.XXXXXX" 2>/dev/null)" || die "adb not found and could not create a temporary file for automatic download. Set DROIDWILD_ADB=/path/to/adb."
   print -u2 -r -- "adb not found. Downloading Android Platform Tools automatically..."
   if ! curl -fL --retry 3 --connect-timeout 15 -o "$ADB_DOWNLOAD_TMP" "$zip_url" >/dev/null 2>&1; then
     rm -f -- "$ADB_DOWNLOAD_TMP" 2>/dev/null
@@ -635,7 +643,7 @@ prop() {
 }
 
 feature_has() {
-  printf '%s\n' "$PM_FEATURES" | grep -qx "feature:$1"
+  printf '%s\n' "$PM_FEATURES" | grep -Fqx "feature:$1"
 }
 
 feature_has_any() {
@@ -1016,7 +1024,7 @@ collect_battery() {
   [[ "$(kv_get "$DUMPSYS_BATTERY" "Wireless powered")" == "true" ]] && power_source="Wireless"
 
   local temp_c="" temp_summary="N/A"
-  if [[ "$temp_raw" == <-> || "$temp_raw" == -* ]]; then
+  if [[ "$temp_raw" == <-> || "$temp_raw" == -<-> ]]; then
     temp_c="$(awk -v t="$temp_raw" 'BEGIN { printf "%.1f", t / 10 }')"
     temp_summary="${temp_c} C"
   fi
@@ -1298,11 +1306,15 @@ collect_hardware() {
 collect_network() {
   section "Network"
 
-  local wifi_summary wifi_mac ssid wifi_fields wifi_std wifi_rssi wifi_link wifi_freq wifi_details wifi_part
+  local wifi_summary wifi_mac ssid wifi_fields wifi_std wifi_rssi wifi_link wifi_freq wifi_details wifi_part wifi_iface ssid_unknown=0
   ssid="$(printf '%s\n' "$WIFI_STATUS" | sed -nE 's/.*connected to "([^"]+)".*/\1/p' | head -1)"
   if [[ -z "$ssid" ]]; then
     ssid="$(printf '%s\n' "$WIFI_STATUS" | sed -nE 's/.*SSID[:=][[:space:]]*"?([^",]+)"?.*/\1/p' | head -1)"
   fi
+  ssid="$(trim "$ssid")"
+  case "${ssid:l}" in
+    ""|"<unknown ssid>"|"unknown"|"<none>"|"none") ssid=""; ssid_unknown=1 ;;
+  esac
   [[ -n "$ssid" ]] && add_term "$ssid"
 
   wifi_fields="$(printf '%s' "$WIFI_STATUS" | tr ',' '\n')"
@@ -1318,6 +1330,8 @@ collect_network() {
     [[ -n "$wifi_link" ]] && wifi_details+="${wifi_details:+, }link ${wifi_link}"
     [[ -n "$wifi_freq" ]] && wifi_details+="${wifi_details:+, }${wifi_freq}"
     [[ -n "$wifi_details" ]] && wifi_summary+=" (${wifi_details})"
+  elif (( ssid_unknown )); then
+    wifi_summary="Connected (SSID hidden/unknown)"
   elif [[ "$WIFI_STATUS" == *"Wifi is disabled"* ]]; then
     wifi_summary="Disabled"
   elif [[ "$WIFI_STATUS" == *"Wifi is enabled"* ]]; then
@@ -1327,8 +1341,17 @@ collect_network() {
   fi
   row "Wi-Fi Status" "$wifi_summary"
 
-  wifi_mac="$(printf '%s\n' "$IP_ADDR" | awk '
-    /^[0-9]+: wlan0([:@]|$)/ { inw=1; next }
+  wifi_iface="$(printf '%s\n' "$WIFI_STATUS" | grep -oE '(swlan|wlan|wl)[0-9]+' | head -1)"
+  if [[ -z "$wifi_iface" ]]; then
+    wifi_iface="$(printf '%s\n' "$IP_ADDR" | awk '
+      /^[0-9]+: / {
+        line=$0; sub(/^[0-9]+: /,"",line); sub(/[:@].*/,"",line)
+        if (line ~ /^(swlan|wlan|wl)[0-9]+$/) { print line; exit }
+      }')"
+  fi
+  [[ -n "$wifi_iface" ]] || wifi_iface="wlan0"
+  wifi_mac="$(printf '%s\n' "$IP_ADDR" | awk -v iface="$wifi_iface" '
+    $0 ~ "^[0-9]+: " iface "([:@]|$)" { inw=1; next }
     inw && /^[0-9]+: / { inw=0 }
     inw && /link\/ether/ { print $2; exit }
   ')"
@@ -1555,18 +1578,22 @@ build_summary() {
 # Redaction
 # ---------------------------------------------------------------------------
 redact_line() {
-  local s="$1" allow_ip="${2:-1}" t
-  for t in "${REDACT_TERMS[@]}"; do
-    [[ -n "$t" ]] || continue
-    s="${s//"$t"/[REDACTED]}"
-  done
-  s="$(printf '%s' "$s" | ALLOW_IP="$allow_ip" perl -0777 -pe '
+  local s="$1" allow_ip="${2:-1}" terms_joined
+  terms_joined="$(printf '%s\n' "${REDACT_TERMS[@]}")"
+  s="$(printf '%s' "$s" | ALLOW_IP="$allow_ip" REDACT_TERMS="$terms_joined" perl -0777 -pe '
+    BEGIN { @terms = split /\n/, ($ENV{REDACT_TERMS}//""); }
+    for my $t (@terms) {
+      next if $t eq "";
+      my $re = qr/(?<![A-Za-z0-9_])\Q$t\E(?![A-Za-z0-9_])/;
+      s/$re/[REDACTED]/g;
+    }
     s/\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b/[REDACTED-UUID]/g;
     s/\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/[REDACTED-MAC]/g;
     if (($ENV{ALLOW_IP}//"1") eq "1") {
+      s/(?<![A-Za-z0-9_:])::ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![A-Za-z0-9_:])/[REDACTED-IP]/gi;
       s/(?<![0-9A-Za-z._-])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9A-Za-z._-])/[REDACTED-IP]/g;
+      s/(?<![A-Za-z0-9_:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}))(?![0-9A-Fa-f:])/[REDACTED-IP]/g;
     }
-    s/(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))(?![0-9A-Fa-f:])/[REDACTED-IP]/g;
   ' 2>/dev/null)"
   print -r -- "$s"
 }
@@ -1574,14 +1601,14 @@ redact_line() {
 apply_redaction() {
   (( REDACT )) || return 0
   sort_redaction_terms
-  local i label allow_ip
+  local i label allow_ip non_ip_re
+  non_ip_re='(^|[^a-z])(version|firmware|revision|build|kernel|driver|model|bundle|hardware|serial|os|culture|locale)([^a-z]|$)'
   for (( i = 1; i <= ${#REC_VALUE[@]}; i++ )); do
     label="${REC_LABEL[$i]:-}"
     allow_ip=1
-    case "$label" in
-      *Version*|*version*|*Firmware*|*firmware*|*Revision*|*Build*|*build*|*Kernel*|*Driver*|*Model*|*Bundle*|*Hardware*|*Serial*|*OS*)
-        allow_ip=0 ;;
-    esac
+    if [[ "${label:l}" =~ $non_ip_re ]]; then
+      allow_ip=0
+    fi
     REC_VALUE[$i]="$(redact_line "${REC_VALUE[$i]}" "$allow_ip")"
   done
 }
@@ -1674,7 +1701,7 @@ _build_text() {
     done
   done
 
-  printf '\n%s\n' "${dim}Generated by ${APP_NAME} v${VERSION} - no device changes; no telemetry; network only used if adb is auto-downloaded.${reset}"
+  printf '\n%s\n' "${dim}Generated by ${APP_NAME} v${VERSION} - audit read-only; benchmark temp files deleted; no telemetry; network only used if adb is auto-downloaded.${reset}"
   printf '%s\n' "${dim}${bar}${reset}"
 }
 
@@ -1730,6 +1757,9 @@ _build_json() {
 
 csv_escape() {
   local s="$1"
+  if [[ "$s" == [=+\-@]* || "$s" == $'\t'* || "$s" == $'\r'* ]]; then
+    s="'$s"
+  fi
   s="${s//\"/\"\"}"
   printf '"%s"' "$s"
 }
@@ -1839,7 +1869,7 @@ EOF
   done
 
   cat <<EOF
-<footer>Generated by ${APP_NAME} v${VERSION} - no device changes; no telemetry; network only used if adb is auto-downloaded.</footer>
+<footer>Generated by ${APP_NAME} v${VERSION} - audit read-only; benchmark temp files deleted; no telemetry; network only used if adb is auto-downloaded.</footer>
 </div>
 </body>
 </html>
@@ -1861,7 +1891,7 @@ remote_span_secs() {
   local span="$1" a b
   a="${span%%|*}"
   b="${span#*|}"
-  if [[ "$a" == <->.<-> && "$b" == <->.<-> ]]; then
+  if [[ ( "$a" == <-> || "$a" == <->.<-> ) && ( "$b" == <-> || "$b" == <->.<-> ) ]]; then
     awk -v a="$a" -v b="$b" 'BEGIN { d = b - a; if (d <= 0.000001) d = 0.000001; printf "%.4f", d }'
     return 0
   fi
@@ -1881,7 +1911,7 @@ score_from_metric() {
 
 bench_helper_kv() {
   local text="$1" key="$2"
-  printf '%s\n' "$text" | awk -F= -v k="$key" '$1 == k { print $2; exit }'
+  printf '%s\n' "$text" | awk -v k="$key" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }'
 }
 
 score_label() {
@@ -1971,26 +2001,40 @@ resolve_storage_test_size() {
 run_storage_test() {
   section "Storage Speed Test"
 
-  local size_mb
-  resolve_storage_test_size
-  size_mb="$RESOLVED_SIZE_MB"
-  local df_line total_k avail_k need_k
+  local size_mb=0 df_line total_k avail_k need_k
   df_line="$(printf '%s\n' "$DF_DATA" | awk 'NF >= 5 { line=$0 } END { print line }')"
   avail_k="$(printf '%s\n' "$df_line" | awk '{ print $(NF-2) }')"
   [[ "$avail_k" == <-> ]] || avail_k=0
-  need_k=$(( size_mb * 1024 + 524288 ))
+  local type_norm="${STORAGE_TYPE:-other}" type_known=0 override_given=0 skip_probe=0
+  case "$type_norm" in hdd|emmc|ufs|nvme) type_known=1 ;; esac
+  [[ "$STORAGE_TEST_MB" != "auto" ]] && override_given=1
+  if (( ! type_known && ! override_given && avail_k < 131072 )); then
+    skip_probe=1
+  fi
+  if (( ! skip_probe )); then
+    resolve_storage_test_size
+    size_mb="$RESOLVED_SIZE_MB"
+  fi
 
   row "Storage Type" "$(storage_type_label "$STORAGE_TYPE")"
   row "Drive Model" "${STORAGE_MODEL:-N/A}"
   row "Drive Serial" "${STORAGE_SERIAL:-N/A}"
   row "NAND Maker" "${STORAGE_NAND:-N/A (not exposed)}"
   row "Drive Controller" "${STORAGE_CONTROLLER:-N/A}"
+  row "Target" "/data/local/tmp"
+  if (( skip_probe )); then
+    row "Status" "Skipped: not enough free space for 64 MiB size probe (need at least 128 MiB free, have $((avail_k / 1024)) MiB)"
+    note "No probe or temporary file was created on the phone."
+    BENCH_STORAGE_SCORE=""
+    BENCH_STORAGE_METRIC=""
+    return
+  fi
   row "Test Size" "${size_mb} MiB ($(awk -v m="$size_mb" 'BEGIN { printf "%.1f", m/1024 }') GiB)"
   row "Size Rule" "${STORAGE_SIZE_RULE:-auto}"
   if [[ -n "$STORAGE_SIZE_PROBE" ]]; then
     row "Size Probe" "$STORAGE_SIZE_PROBE"
   fi
-  row "Target" "/data/local/tmp"
+  need_k=$(( size_mb * 1024 + 524288 ))
 
   if (( avail_k < need_k )); then
     row "Status" "Skipped: not enough free space on /data (need $((need_k / 1024)) MiB free, have $((avail_k / 1024)) MiB)"
@@ -2153,9 +2197,10 @@ run_cpu_stress_test() {
     return
   fi
 
-  local temp_before temp_after temp_before_c="N/A" temp_after_c="N/A"
-  temp_before="$(kv_get "$DUMPSYS_BATTERY" "temperature")"
-  if [[ "$temp_before" == <-> || "$temp_before" == -* ]]; then
+  local pre_batt post_batt temp_before temp_after temp_before_c="N/A" temp_after_c="N/A"
+  pre_batt="$(adb_shell dumpsys battery)"
+  temp_before="$(kv_get "$pre_batt" "temperature")"
+  if [[ "$temp_before" == <-> || "$temp_before" == -<-> ]]; then
     temp_before_c="$(awk -v t="$temp_before" 'BEGIN { printf "%.1f", t / 10 }')"
   fi
 
@@ -2165,33 +2210,38 @@ run_cpu_stress_test() {
   adb_capture_to $(( STRESS_SECONDS + 60 )) -s "$SERIAL" shell "$stress_cmd" >/dev/null 2>&1 || true
   BENCH_ADB_PIDS=""
 
-  local post_batt
   post_batt="$(adb_shell dumpsys battery)"
   temp_after="$(kv_get "$post_batt" "temperature")"
-  if [[ "$temp_after" == <-> || "$temp_after" == -* ]]; then
+  if [[ "$temp_after" == <-> || "$temp_after" == -<-> ]]; then
     temp_after_c="$(awk -v t="$temp_after" 'BEGIN { printf "%.1f", t / 10 }')"
   fi
 
   post_out="$(android_hash_bench "$algo" "$cores")"
   post_mbs="${post_out%%|*}"
   post_secs="$(printf '%s' "$post_out" | cut -d'|' -f2)"
-  [[ "$post_mbs" == <-> && "$post_mbs" -gt 0 ]] || post_mbs="$pre_mbs"
+  if [[ "$post_mbs" != <-> || "$post_mbs" -le 0 ]]; then
+    post_mbs=""
+  fi
 
   row "CPU Cores Used" "$cores"
   row "Stress Duration" "${STRESS_SECONDS} s all-core busy loops"
   row "CPU Hash Benchmark" "$(printf '%s' "$algo" | tr '[:lower:]' '[:upper:]') across ${cores} cores (${cores} x 64 MiB streaming)"
   row "Throughput" "${pre_mbs} MB/s hashed (total across ${cores} cores)"
-  row "Before / After Stress" "${pre_mbs} / ${post_mbs} MB/s"
+  row "Before / After Stress" "${pre_mbs} / ${post_mbs:-Failed} MB/s"
   local stability="N/A"
-  if [[ "$pre_mbs" == <-> && "$pre_mbs" -gt 0 && "$post_mbs" == <-> ]]; then
-    local pct
-    pct="$(awk -v a="$pre_mbs" -v b="$post_mbs" 'BEGIN { printf "%.0f", b / a * 100 }')"
-    if (( pct < 80 )); then
-      stability="Throttled (after/before ${pct}%)"
-    elif (( pct < 90 )); then
-      stability="Slight drop (after/before ${pct}%)"
+  if [[ "$pre_mbs" == <-> && "$pre_mbs" -gt 0 ]]; then
+    if [[ "$post_mbs" == <-> && "$post_mbs" -gt 0 ]]; then
+      local pct
+      pct="$(awk -v a="$pre_mbs" -v b="$post_mbs" 'BEGIN { printf "%.0f", b / a * 100 }')"
+      if (( pct < 80 )); then
+        stability="Throttled (after/before ${pct}%)"
+      elif (( pct < 90 )); then
+        stability="Slight drop (after/before ${pct}%)"
+      else
+        stability="Stable (after/before ${pct}%)"
+      fi
     else
-      stability="Stable (after/before ${pct}%)"
+      stability="N/A (post-stress benchmark failed)"
     fi
   fi
   row "Thermal Stability" "$stability"
@@ -2330,8 +2380,11 @@ write_outputs() {
 # ---------------------------------------------------------------------------
 main() {
   parse_args "$@"
+  have perl || die "required command not found: perl (used for JSON/HTML escaping, redaction and command timeouts)."
+  trap cleanup EXIT
+  trap 'cleanup; exit 130' INT
+  trap 'cleanup; exit 143' TERM
   find_adb
-  trap cleanup EXIT INT TERM
 
   if (( BENCH_MODE )); then
     detect_device

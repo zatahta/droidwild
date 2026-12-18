@@ -87,9 +87,10 @@ EOF
     ;;
   pf=*) exit 0 ;;
   "for p in \$(cat /data/local/tmp/droidwild-stress-"*) exit 0 ;;
-  "rm -f /data/local/tmp/droidwild-stress-"*) exit 0 ;;
   "getprop")
-    cat <<'EOF'
+    mock_crypto_state="encrypted"
+    if [[ "${MOCK_DROIDWILD_UNENCRYPTED:-0}" == "1" ]]; then mock_crypto_state="unencrypted"; fi
+    cat <<EOF
 [ro.product.manufacturer]: [Google]
 [ro.product.brand]: [google]
 [ro.product.model]: [Pixel 7]
@@ -106,7 +107,7 @@ EOF
 [ro.boot.verifiedbootstate]: [green]
 [ro.boot.flash.locked]: [1]
 [ro.boot.vbmeta.device_state]: [locked]
-[ro.crypto.state]: [encrypted]
+[ro.crypto.state]: [$mock_crypto_state]
 [ro.crypto.type]: [file]
 [ro.product.cpu.abi]: [arm64-v8a]
 [ro.product.cpu.abilist]: [arm64-v8a,armeabi-v7a,armeabi]
@@ -372,41 +373,17 @@ EOF
     # No root indicators in mock.
     exit 0
     ;;
-  "dd if=/dev/zero of=/data/local/tmp/droidwild-storage-test-"*)
-    sleep 0.05
-    exit 0
-    ;;
-  "dd if=/dev/zero of=/data/local/tmp/droidwild-size-probe-"*)
-    sleep 0.05
-    exit 0
-    ;;
   "rm -f /data/local/tmp/droidwild-size-probe-"*)
     exit 0
     ;;
-  "test -f /data/local/tmp/droidwild-storage-test-"*)
-    echo "yes"
+  "rm -f /data/local/tmp/droidwild-storage-test-"*)
+    rm -f "${TMPDIR:-/tmp}/droidwild-mock-storage-bytes" 2>/dev/null
     exit 0
     ;;
-  "dd if=/data/local/tmp/droidwild-storage-test-"*)
-    sleep 0.05
+  "rm -f /data/local/tmp/droidwild-stress-"*)
     exit 0
     ;;
-  "rm -f /data/local/tmp/droidwild-storage-test-"*|"sync")
-    exit 0
-    ;;
-  "dd if=/dev/zero of=/dev/null "*) 
-    sleep 0.05
-    exit 0
-    ;;
-  i=0*sha256sum*)
-    sleep 0.2
-    exit 0
-    ;;
-  i=0*md5sum*|i=0*cksum*)
-    exit 0
-    ;;
-  pids=*)
-    sleep 0.1
+  "sync")
     exit 0
     ;;
   *)

@@ -14,10 +14,10 @@
     Removes the install folder and the PATH entry.
 
 .PARAMETER FromGitHub
-    Optional raw base URL, for example
+    Optional HTTPS raw base URL, for example
     https://raw.githubusercontent.com/zatahta/droidwild/main
     When set (or when run without local files, e.g. via irm | iex),
-    droidwild.ps1 and dw.cmd are downloaded from that URL.
+    droidwild.ps1 and SHA256SUMS are downloaded from that URL and verified.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -26,7 +26,7 @@
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $p=Join-Path $env:TEMP 'droidwild-install.ps1'; iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p -UseBasicParsing; & powershell -ExecutionPolicy Bypass -File $p"
+    powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP 'droidwild-install.ps1'; iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p -UseBasicParsing; & powershell -ExecutionPolicy Bypass -File $p"
 #>
 [CmdletBinding()]
 param(
@@ -77,17 +77,53 @@ try { $srcDir = Split-Path -Parent $MyInvocation.MyCommand.Path } catch { $srcDi
 $srcScript = if ($srcDir) { Join-Path $srcDir 'droidwild.ps1' } else { $null }
 $srcCmd = if ($srcDir) { Join-Path $srcDir 'dw.cmd' } else { $null }
 
+$inMemory = [string]::IsNullOrWhiteSpace($PSCommandPath)
+
 if ($Uninstall) {
     $current = Get-UserPath
     $normInstall = $InstallDir.TrimEnd('\')
     $parts = @($current -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ine $normInstall) })
     Set-UserPath -Value ($parts -join ';')
     if (Test-Path -LiteralPath $InstallDir) {
-        Remove-Item -LiteralPath $InstallDir -Recurse -Force
-        Write-Host "Removed $InstallDir"
+        $resolvedInstall = (Resolve-Path -LiteralPath $InstallDir -ErrorAction Stop).Path
+        $homeNorm = [System.IO.Path]::GetFullPath($HOME).TrimEnd('\')
+        if ([string]::IsNullOrWhiteSpace($resolvedInstall) -or $resolvedInstall.TrimEnd('\').Length -le 3 -or $resolvedInstall.TrimEnd('\') -ieq $homeNorm) {
+            throw "Refusing to uninstall unsafe path: $resolvedInstall"
+        }
+        $markerCore = Join-Path $resolvedInstall 'droidwild-core.ps1'
+        $markerCmd = Join-Path $resolvedInstall 'dw.cmd'
+        if ((Test-Path -LiteralPath $markerCore) -or (Test-Path -LiteralPath $markerCmd)) {
+            foreach ($knownName in @('droidwild-core.ps1', 'dw.cmd', 'droidwild.ps1')) {
+                $knownPath = Join-Path $resolvedInstall $knownName
+                if (Test-Path -LiteralPath $knownPath) {
+                    Remove-Item -LiteralPath $knownPath -Force -ErrorAction SilentlyContinue
+                }
+            }
+            $platformTools = Join-Path $resolvedInstall 'platform-tools'
+            if (Test-Path -LiteralPath $platformTools) {
+                $ptLooksLikeAdb = (Test-Path -LiteralPath (Join-Path $platformTools 'adb.exe')) -or (Test-Path -LiteralPath (Join-Path $platformTools 'adb'))
+                if ($ptLooksLikeAdb) {
+                    Remove-Item -LiteralPath $platformTools -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                else {
+                    Write-Host "Leaving $platformTools untouched because it does not look like downloaded Android Platform Tools."
+                }
+            }
+            $remaining = @(Get-ChildItem -LiteralPath $resolvedInstall -Force -ErrorAction SilentlyContinue)
+            if ($remaining.Count -eq 0) {
+                Remove-Item -LiteralPath $resolvedInstall -Force -ErrorAction SilentlyContinue
+                Write-Host "Removed $resolvedInstall"
+            }
+            else {
+                Write-Host "Removed droidwild files from $resolvedInstall (left $($remaining.Count) unexpected item(s) untouched)."
+            }
+        }
+        else {
+            Write-Host "Refusing to delete $InstallDir because it does not look like a droidwild install directory."
+        }
     }
     Write-Host 'Uninstalled droidwild. Open a new terminal for PATH changes to take effect.'
-    exit 0
+    if ($inMemory) { return } else { exit 0 }
 }
 
 $remoteBase = ''
@@ -96,6 +132,12 @@ if (-not [string]::IsNullOrWhiteSpace($FromGitHub)) {
 }
 elseif ([string]::IsNullOrWhiteSpace($srcDir) -or -not (Test-Path -LiteralPath $srcScript)) {
     $remoteBase = 'https://raw.githubusercontent.com/zatahta/droidwild/main'
+}
+if ($remoteBase) {
+    $uri = $null
+    if (-not [Uri]::TryCreate($remoteBase, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ine 'https') {
+        throw "-FromGitHub must be an https:// URL (plaintext http:// is not allowed): $remoteBase"
+    }
 }
 
 if (-not (Test-Path -LiteralPath $InstallDir)) {
@@ -109,13 +151,30 @@ $legacyPath = Join-Path $InstallDir 'droidwild.ps1'
 if (Test-Path -LiteralPath $legacyPath) { try { Remove-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue } catch { } }
 
 if ($remoteBase) {
-    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
-    Write-Host "Downloading droidwild.ps1 from $remoteBase ..."
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $tmpDownload = Join-Path ([System.IO.Path]::GetTempPath()) ('droidwild-core-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
+    $manifestPath = Join-Path ([System.IO.Path]::GetTempPath()) ('droidwild-sha256-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
     try {
-        Invoke-WebRequest -Uri ($remoteBase + '/droidwild.ps1') -OutFile $corePath -UseBasicParsing
+        Write-Host "Downloading droidwild.ps1 from $remoteBase ..."
+        try {
+            Invoke-WebRequest -Uri ($remoteBase + '/droidwild.ps1') -OutFile $tmpDownload -UseBasicParsing
+            Invoke-WebRequest -Uri ($remoteBase + '/SHA256SUMS') -OutFile $manifestPath -UseBasicParsing
+        }
+        catch {
+            throw "Download failed from $remoteBase : $($_.Exception.Message). Check internet access and the URL, then retry."
+        }
+        $expected = $null
+        foreach ($line in (Get-Content -LiteralPath $manifestPath -ErrorAction Stop)) {
+            if ($line -match '^\s*([0-9A-Fa-f]{64})\s+\*?droidwild\.ps1\s*$') { $expected = $Matches[1].ToLowerInvariant(); break }
+        }
+        if (-not $expected) { throw "SHA256SUMS did not contain an entry for droidwild.ps1" }
+        $actual = (Get-FileHash -LiteralPath $tmpDownload -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) { throw "SHA-256 verification failed for droidwild.ps1 (expected $expected, got $actual)" }
+        Move-Item -LiteralPath $tmpDownload -Destination $corePath -Force
     }
-    catch {
-        throw "Download failed from $remoteBase : $($_.Exception.Message). Check internet access and the URL, then retry."
+    finally {
+        if (Test-Path -LiteralPath $tmpDownload) { try { Remove-Item -LiteralPath $tmpDownload -Force -ErrorAction SilentlyContinue } catch { } }
+        if (Test-Path -LiteralPath $manifestPath) { try { Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue } catch { } }
     }
 }
 else {
@@ -138,7 +197,7 @@ if (-not $hasAdb) {
 if (-not $hasAdb) {
     $zipPath = $null
     try {
-        try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
         Write-Host 'adb not found. Downloading Android Platform Tools automatically...'
         $zipPath = Join-Path ([System.IO.Path]::GetTempPath()) ("droidwild-platform-tools-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".zip")
         Invoke-WebRequest -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile $zipPath -UseBasicParsing

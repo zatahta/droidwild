@@ -64,16 +64,36 @@ jobs:
               assert d["tool"] == "droidwild"
               min_sections = 4 if "bench" in pattern else 8
               assert len(d["sections"]) >= min_sections
+          for d in ("out-zsh", "out-zsh-nobench", "out-zsh-redact", "out-zsh-bench"):
+              html = open(glob.glob(d + "/*.html")[0]).read()
+              assert "<html" in html and "</html>" in html and "<table>" in html
+              with open(glob.glob(d + "/*.csv")[0], newline="") as fh:
+                  rows = list(csv.reader(fh))
+              assert rows and rows[0] == ["section", "kind", "label", "value"], f"bad CSV header in {d}"
+              assert glob.glob(d + "/*.log"), f"missing log in {d}"
           red = json.load(open(glob.glob("out-zsh-redact/*.json")[0]))
           assert red["redacted"] is True
-          for p in ("out-zsh/*.html", "out-zsh/*.csv", "out-zsh/*.log"):
-              assert glob.glob(p), f"missing {p}"
           for f in glob.glob("out-zsh-redact/*"):
               text = open(f).read()
-              for leak in ("R58MFAKE12345", "a1b2c3d4e5f60718", "Pixel 7 Test Phone", "aa:bb:cc:11:22:33", "192.168.1.55"):
+              for leak in ("R58MFAKE12345", "a1b2c3d4e5f60718", "Pixel 7 Test Phone", "aa:bb:cc:11:22:33", "11:22:33:44:55:66", "HomeWiFiTest", "pixel-test-host", "UFSMOCK123456", "192.168.1.55"):
                   assert leak not in text, f"redaction leak {leak} in {f}"
           print("zsh mock reports OK")
           PY
+
+      - name: Test exit codes and error paths (zsh)
+        run: |
+          set +e
+          ./droidwild.zsh --definitely-invalid >/dev/null 2>&1
+          rc=$?
+          if [ "$rc" -ne 1 ]; then echo "invalid option exit code was $rc"; exit 1; fi
+          DROIDWILD_ADB=/nonexistent/adb ./droidwild.zsh --no-color >/dev/null 2>&1
+          rc=$?
+          if [ "$rc" -ne 1 ]; then echo "invalid DROIDWILD_ADB exit code was $rc"; exit 1; fi
+          export DROIDWILD_ADB="$PWD/tests/mock-adb.sh"
+          MOCK_DROIDWILD_UNENCRYPTED=1 ./droidwild.zsh --no-color >/dev/null 2>&1
+          rc=$?
+          if [ "$rc" -ne 3 ]; then echo "CRITICAL finding exit code was $rc, expected 3"; exit 1; fi
+          echo "zsh exit codes OK"
 
       - name: Smoke audit with mock adb (PowerShell)
         shell: pwsh
@@ -87,7 +107,7 @@ jobs:
       - name: Validate PowerShell mock reports
         run: |
           python3 - <<'PY'
-          import glob, json
+          import glob, json, csv
           for pattern in ("out-ps/*.json", "out-ps-nobench/*.json", "out-ps-redact/*.json", "out-ps-bench/*.json"):
               files = glob.glob(pattern)
               assert files, f"missing JSON for {pattern}"
@@ -95,14 +115,33 @@ jobs:
               assert d["tool"] == "droidwild"
               min_sections = 4 if "bench" in pattern else 8
               assert len(d["sections"]) >= min_sections
+          for d in ("out-ps", "out-ps-nobench", "out-ps-redact", "out-ps-bench"):
+              html = open(glob.glob(d + "/*.html")[0]).read()
+              assert "<html" in html and "</html>" in html and "<table>" in html
+              with open(glob.glob(d + "/*.csv")[0], newline="") as fh:
+                  rows = list(csv.reader(fh))
+              assert rows and rows[0] == ["section", "kind", "label", "value"], f"bad CSV header in {d}"
+              assert glob.glob(d + "/*.log"), f"missing log in {d}"
           red = json.load(open(glob.glob("out-ps-redact/*.json")[0]))
           assert red["redacted"] is True
           for f in glob.glob("out-ps-redact/*"):
               text = open(f).read()
-              for leak in ("R58MFAKE12345", "a1b2c3d4e5f60718", "Pixel 7 Test Phone", "aa:bb:cc:11:22:33", "192.168.1.55"):
+              for leak in ("R58MFAKE12345", "a1b2c3d4e5f60718", "Pixel 7 Test Phone", "aa:bb:cc:11:22:33", "11:22:33:44:55:66", "HomeWiFiTest", "pixel-test-host", "UFSMOCK123456", "192.168.1.55"):
                   assert leak not in text, f"redaction leak {leak} in {f}"
           print("PowerShell mock reports OK")
           PY
+
+      - name: Test exit codes and error paths (PowerShell)
+        shell: pwsh
+        run: |
+          $env:DROIDWILD_ADB = (Join-Path $PWD "tests/mock-adb.sh")
+          $env:MOCK_DROIDWILD_UNENCRYPTED = "1"
+          pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -NoColor *> $null
+          if ($LASTEXITCODE -ne 3) { throw "CRITICAL finding exit code was $LASTEXITCODE, expected 3" }
+          Remove-Item Env:MOCK_DROIDWILD_UNENCRYPTED
+          pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -StorageSize 999999999999 -NoColor *> $null
+          if ($LASTEXITCODE -ne 1) { throw "invalid StorageSize exit code was $LASTEXITCODE, expected 1" }
+          Write-Host "PowerShell exit codes OK"
 
       - name: Upload reports
         uses: actions/upload-artifact@v4
@@ -117,3 +156,32 @@ jobs:
             out-ps-redact/
             out-zsh-bench/
             out-ps-bench/
+
+  windows-ps51:
+    name: Windows PowerShell 5.1 parse + help smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse check (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          foreach ($p in @("$PWD\droidwild.ps1", "$PWD\install.ps1")) {
+            $t = $null; $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$t, [ref]$e)
+            if ($e.Count -gt 0) {
+              $e | ForEach-Object { Write-Host ("{0}:{1} {2}" -f $_.Extent.StartLineNumber, $_.Extent.StartColumnNumber, $_.Message) }
+              throw "Parse errors found in $p"
+            }
+          }
+          Write-Host "Windows PowerShell 5.1 parse OK"
+      - name: Help, version and argument validation smoke
+        shell: powershell
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\droidwild.ps1 -Version
+          if ($LASTEXITCODE -ne 0) { throw "droidwild -Version exited $LASTEXITCODE" }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\droidwild.ps1 -Help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "droidwild -Help exited $LASTEXITCODE" }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\droidwild.ps1 -StorageSize 999999999999 -NoColor | Out-Null
+          if ($LASTEXITCODE -ne 1) { throw "invalid StorageSize exited $LASTEXITCODE, expected 1" }
+          Write-Host "Windows PowerShell 5.1 smoke OK"
+          exit 0

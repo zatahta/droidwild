@@ -2,6 +2,23 @@
 
 All notable changes to droidwild are documented here.
 
+## [1.2.1] - 2026-12-19
+
+### Fixed
+- Post-stress hash benchmark failures are no longer replaced with pre-stress throughput: failed runs report `Failed` and `Thermal Stability: N/A (post-stress benchmark failed)` instead of fake 100% stability.
+- `droidwild.zsh` now checks for and documents its `perl` dependency at startup (system perl is used for JSON/HTML escaping, redaction and ADB command timeouts) instead of silently writing blank reports when perl is missing.
+- Redaction parity between zsh and PowerShell: identical generic/reserved word lists, word-bounded term replacement, IPv4-mapped IPv6 support and `::` boundaries that avoid matching identifiers, and word-boundary OS/version label matching (so labels like `USB Host` are not treated as `OS`). CSV exports neutralize spreadsheet formula prefixes.
+- Windows argument quoting now preserves empty arguments and doubles backslashes before quotes/trailing quotes; ADB Process objects are disposed after each call.
+- Wi-Fi status/MAC parsing handles non-`wlan0` interface names and reports hidden/`<unknown ssid>` SSIDs without treating them as real names.
+- `-StorageSize` is validated in audit-only mode and overflow-safe; `--storage-size`/`-StorageSize` handling no longer overflows Int32.
+- Storage probe/free-space guard runs before the 64 MiB probe; remote timing accepts integer uptime values; `bench_helper_kv` preserves values containing `=`; negative temperature validation rejects non-numeric `-foo` values; `feature_has` uses fixed-string matching.
+- Pre-stress battery temperature is fetched fresh; input/output footers and usage text accurately describe audit read-only vs benchmark temp files.
+- Fixed stale battery temp/serial edge cases and updated mock ADB state-file cleanup/dead branches; CI now validates CSV/HTML, more redaction tokens, error/exit-code-3 paths, and adds a Windows PowerShell 5.1 parse/help smoke job.
+
+### Security / installers
+- Remote installers require HTTPS (reject plaintext `http://` base URLs) and verify downloaded `droidwild.ps1`/`droidwild.zsh` against `SHA256SUMS` before installing; TLS 1.2 is added via bitwise OR so newer TLS versions are not overwritten.
+- `install.ps1 -Uninstall` only removes known droidwild files and `platform-tools` when install markers exist, refuses unsafe paths, and returns instead of calling `exit` when run in-memory. Shell installer temp downloads use `mktemp` + cleanup trap and resolve relative `XDG_DATA_HOME` safely.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

@@ -1,8 +1,9 @@
-# droidwild - read-only Android device audit and diagnostics over ADB.
+# droidwild - Android device audit and diagnostics over ADB.
 # Built to check new, used and refurbished Android phones/tablets from
 # Windows (PowerShell 5.1+ / 7+) or macOS/Linux with pwsh installed.
 #
-# No dependencies beyond adb (Android Platform Tools).
+# No dependencies beyond PowerShell and adb (Android Platform Tools).
+# Audit mode is read-only; benchmark switches write a temporary file that is deleted.
 #
 # License: MIT
 
@@ -32,7 +33,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '1.2.0'
+$script:AppVersion = '1.2.1'
 $script:AppName = 'droidwild'
 $script:ColorOn = $false
 $script:Adb = ''
@@ -166,7 +167,7 @@ function Add-Term {
     $t = Get-Trim $Term
     if ($t.Length -lt 3) { return }
     $tl = $t.ToLowerInvariant()
-    $generic = @('user', 'admin', 'administrator', 'root', 'guest', 'android', 'phone', 'tablet', 'device', 'host', 'local', 'localhost', 'home', 'public', 'default', 'owner', 'system', 'unknown', 'null', 'n/a', 'na', 'test', 'temp', 'temporary', 'pc', 'computer', 'mobile', 'pixel', 'galaxy')
+    $generic = @('user', 'admin', 'administrator', 'root', 'guest', 'android', 'phone', 'tablet', 'device', 'host', 'local', 'localhost', 'home', 'public', 'default', 'owner', 'system', 'unknown', 'null', 'n/a', 'na', 'test', 'temp', 'temporary', 'pc', 'computer', 'mobile', 'samsung', 'galaxy', 'pixel', 'xiaomi', 'redmi', 'oneplus', 'oppo', 'vivo', 'motorola', 'google', 'nexus', 'pixel 7', 'pixel 8', 'pixel 9', 'galaxy s20', 'galaxy s21', 'galaxy s22', 'galaxy s23', 'galaxy s24', 'galaxy s25', 'android device', 'warning', 'critical', 'info', 'ok', 'data', 'summary', 'verdict', 'finding', 'findings', 'metadata', 'error', 'errors', 'benchmark', 'storage', 'stage', 'stage1', 'stage2', 'stage3', 'stage4', 'extra', 'all', 'true', 'false', 'none', 'enabled', 'disabled', 'yes', 'no', 'pass', 'fail', 'passed', 'failed', 'health', 'status', 'detail', 'details', 'json', 'html', 'csv', 'log')
     if ($generic -contains $tl) { return }
     $model = (Get-Prop 'ro.product.model')
     if ($model -and $tl -eq $model.ToLowerInvariant()) { return }
@@ -274,7 +275,7 @@ function Add-Raw {
 # ---------------------------------------------------------------------------
 function Show-Usage {
     @'
-droidwild - read-only Android audit, hardware inventory, diagnostics and
+droidwild - Android audit, hardware inventory, diagnostics and
 security check over ADB, built to check new, used and refurbished Android
 phones and tablets from Windows, macOS or Linux.
 
@@ -319,24 +320,46 @@ Examples:
   droidwild -OutputDir C:\Reports
   droidwild -Serial R58M123456A
 
-Read-only by design: no settings are changed, nothing is installed, no files
-on the phone are read or written. droidwild only uses the network to
-automatically download Android Platform Tools (adb) if missing; no telemetry.
+Audit mode is read-only: no settings are changed, nothing is installed, and no
+personal files are read or written. Benchmark modes (-StorageTest, -RamTest,
+-StressTest, -Benchmark, and -Deep unless -NoBenchmark is given) create a
+temporary file under /data/local/tmp and run CPU load; the file is deleted on
+exit. droidwild only uses the network to automatically download Android Platform
+Tools (adb) if missing; no telemetry.
 '@ | Write-Output
 }
 
 # ---------------------------------------------------------------------------
 # ADB handling
 # ---------------------------------------------------------------------------
+function Format-ProcessArgument {
+    param([string]$Arg)
+    if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    foreach ($ch in $Arg.ToCharArray()) {
+        if ($ch -eq '\') { $bs++; continue }
+        if ($ch -eq '"') {
+            if ($bs -gt 0) { [void]$sb.Append('\' * ($bs * 2)); $bs = 0 }
+            [void]$sb.Append('\"')
+        }
+        else {
+            if ($bs -gt 0) { [void]$sb.Append('\' * $bs); $bs = 0 }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\' * ($bs * 2)) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Convert-ToArgString {
     param([string[]]$Arguments)
     $parts = @()
     foreach ($a in $Arguments) {
-        $arg = if ($null -eq $a) { '' } else { [string]$a }
-        if ($arg -match '[\s"]') {
-            $arg = '"' + ($arg -replace '"', '\"') + '"'
-        }
-        $parts += $arg
+        $parts += (Format-ProcessArgument ([string]$a))
     }
     return ($parts -join ' ')
 }
@@ -352,17 +375,22 @@ function Invoke-AdbProcess {
     $psi.CreateNoWindow = $true
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo = $psi
-    try { [void]$p.Start() } catch { return '' }
-    $outTask = $p.StandardOutput.ReadToEndAsync()
-    $errTask = $p.StandardError.ReadToEndAsync()
-    $exited = $p.WaitForExit($TimeoutSec * 1000)
-    if (-not $exited) {
-        try { $p.Kill() } catch { }
-        return ''
+    try {
+        try { [void]$p.Start() } catch { return '' }
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $exited = $p.WaitForExit($TimeoutSec * 1000)
+        if (-not $exited) {
+            try { $p.Kill() } catch { }
+            return ''
+        }
+        try { $out = $outTask.Result } catch { $out = '' }
+        if ($null -eq $out) { return '' }
+        return (($out -replace "`r", '').TrimEnd("`n"))
     }
-    try { $out = $outTask.Result } catch { $out = '' }
-    if ($null -eq $out) { return '' }
-    return (($out -replace "`r", '').TrimEnd("`n"))
+    finally {
+        try { $p.Dispose() } catch { }
+    }
 }
 
 function Invoke-AdbShell {
@@ -464,7 +492,7 @@ function Find-Adb {
             }
             $zipPath = Join-Path ([System.IO.Path]::GetTempPath()) ("droidwild-platform-tools-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".zip")
             Write-Host "adb not found. Downloading Android Platform Tools automatically..." -ForegroundColor Yellow
-            try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+            try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
             try {
                 Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
                 Expand-Archive -LiteralPath $zipPath -DestinationPath $destDir -Force
@@ -1326,6 +1354,9 @@ function Collect-Network {
     $ssid = ''
     if ($script:WifiStatus -match 'connected to "([^"]+)"') { $ssid = $Matches[1] }
     elseif ($script:WifiStatus -match 'SSID[:=]\s*"?([^",]+)"?') { $ssid = $Matches[1].Trim() }
+    $ssid = Get-Trim $ssid
+    $ssidUnknown = $false
+    if ($ssid -eq '' -or $ssid -match '^(?i)(<unknown ssid>|unknown|<none>|none)$') { $ssid = ''; $ssidUnknown = $true }
     if ($ssid) { Add-Term $ssid }
 
     $wifiStd = ''
@@ -1349,15 +1380,26 @@ function Collect-Network {
         if ($wifiFreq) { $wparts += $wifiFreq }
         if ($wparts.Count -gt 0) { $wifiText += " ($($wparts -join ', '))" }
     }
+    elseif ($ssidUnknown) { $wifiText = 'Connected (SSID hidden/unknown)' }
     elseif ($script:WifiStatus -match 'Wifi is disabled') { $wifiText = 'Disabled' }
     elseif ($script:WifiStatus -match 'Wifi is enabled') { $wifiText = 'Enabled (not connected)' }
     else { $wifiText = 'N/A (cmd wifi status unavailable)' }
     Add-Row 'Wi-Fi Status' $wifiText
 
+    $wifiIface = ''
+    $mWifi = [regex]::Match($script:WifiStatus, '(swlan|wlan|wl)[0-9]+')
+    if ($mWifi.Success) { $wifiIface = $mWifi.Value }
+    if (-not $wifiIface) {
+        foreach ($l in (Get-Lines $script:IpAddr)) {
+            $mi = [regex]::Match($l, '^\d+:\s+((?:swlan|wlan|wl)[0-9]+)[:@\s]')
+            if ($mi.Success) { $wifiIface = $mi.Groups[1].Value; break }
+        }
+    }
+    if (-not $wifiIface) { $wifiIface = 'wlan0' }
     $wifiMac = ''
     $inWifi = $false
     foreach ($l in (Get-Lines $script:IpAddr)) {
-        if ($l -match '^\d+:\s+wlan0([:@\s]|$)') { $inWifi = $true; continue }
+        if ($l -match ('^\d+:\s+' + [regex]::Escape($wifiIface) + '([:@\s]|$)')) { $inWifi = $true; continue }
         if ($inWifi -and $l -match '^\d+:\s+') { $inWifi = $false }
         if ($inWifi -and $l -match 'link/ether\s+([0-9A-Fa-f:]{17})') { $wifiMac = $Matches[1]; break }
     }
@@ -1610,14 +1652,16 @@ function Protect-Line {
     $s = $Text
     foreach ($t in $script:RedactTerms) {
         if (-not $t) { continue }
-        $s = [regex]::Replace($s, [regex]::Escape($t), '[REDACTED]')
+        $pattern = '(?<![A-Za-z0-9_])' + [regex]::Escape($t) + '(?![A-Za-z0-9_])'
+        $s = [regex]::Replace($s, $pattern, '[REDACTED]')
     }
     $s = [regex]::Replace($s, '\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b', '[REDACTED-UUID]')
     $s = [regex]::Replace($s, '\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b', '[REDACTED-MAC]')
     if ($AllowIp) {
+        $s = [regex]::Replace($s, '(?<![A-Za-z0-9_:])::ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![A-Za-z0-9_:])', '[REDACTED-IP]', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
         $s = [regex]::Replace($s, '(?<![0-9A-Za-z._-])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9A-Za-z._-])', '[REDACTED-IP]')
+        $s = [regex]::Replace($s, '(?<![A-Za-z0-9_:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}))(?![0-9A-Fa-f:])', '[REDACTED-IP]')
     }
-    $s = [regex]::Replace($s, '(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?:(?::[0-9A-Fa-f]{1,4}){1,6})|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))(?![0-9A-Fa-f:])', '[REDACTED-IP]')
     return $s
 }
 
@@ -1627,7 +1671,7 @@ function Apply-Redaction {
     for ($i = 0; $i -lt $script:RecValue.Count; $i++) {
         $allowIp = $true
         $label = [string]$script:RecLabel[$i]
-        if ($label -match '(?i)version|firmware|revision|build|kernel|driver|model|bundle|hardware|serial|OS') { $allowIp = $false }
+        if ($label -match '(?i)\b(?:version|firmware|revision|build|kernel|driver|model|bundle|hardware|serial|os|culture|locale)\b') { $allowIp = $false }
         $script:RecValue[$i] = Protect-Line $script:RecValue[$i] $allowIp
     }
 }
@@ -1638,13 +1682,24 @@ function Apply-Redaction {
 function Convert-StorageSizeToMB {
     param([string]$Value)
     $v = Get-Trim $Value
+    $raw = ''
+    $mult = 1
     if ($v -match '^(?i)(\d+)\s*([GM])$') {
-        $num = [int]$Matches[1]
-        if ($Matches[2] -ieq 'G') { $num = $num * 1024 }
-        return $num
+        $raw = $Matches[1]
+        if ($Matches[2] -ieq 'G') { $mult = 1024 }
     }
-    if ($v -match '^\d+$') { return [int]$v }
-    Fail "--storage-size / -StorageSize must look like 2G, 2048M or 2048 (MiB)"
+    elseif ($v -match '^\d+$') {
+        $raw = $v
+    }
+    else {
+        Fail "--storage-size / -StorageSize must look like 2G, 2048M or 2048 (MiB)"
+    }
+    if ($raw.Length -gt 7) { Fail '-StorageSize must be between 64 MiB and 16384 MiB' }
+    [int64]$num = 0
+    if (-not [int64]::TryParse($raw, [ref]$num)) { Fail "--storage-size / -StorageSize must look like 2G, 2048M or 2048 (MiB)" }
+    [int64]$scaled = $num * [int64]$mult
+    if ($scaled -lt 64 -or $scaled -gt 16384) { Fail '-StorageSize must be between 64 MiB and 16384 MiB' }
+    return [int]$scaled
 }
 
 function ConvertTo-MbSizeText {
@@ -1812,8 +1867,6 @@ function Resolve-StorageTestSize {
 function Invoke-StorageTest {
     Add-Section 'Storage Speed Test'
 
-    Resolve-StorageTestSize
-    $sizeMb = $script:ResolvedSizeMB
     $dfLine = ''
     foreach ($l in (Get-Lines $script:DfData)) {
         $t = $l.Trim()
@@ -1828,17 +1881,33 @@ function Invoke-StorageTest {
         $n = $parts.Count
         if ($parts[$n - 3] -match '^\d+$') { $availK = [int64]$parts[$n - 3] }
     }
-    $needK = [int64]$sizeMb * 1024 + 524288
+    $typeNorm = if ($script:StorageType) { ([string]$script:StorageType).ToLowerInvariant() } else { 'other' }
+    $typeKnown = @('hdd', 'emmc', 'ufs', 'nvme') -contains $typeNorm
+    $overrideGiven = -not $script:StorageSizeAuto
+    $skipProbe = ((-not $typeKnown) -and (-not $overrideGiven) -and ($availK -lt 131072))
+    $sizeMb = 0
+    if (-not $skipProbe) {
+        Resolve-StorageTestSize
+        $sizeMb = [int]$script:ResolvedSizeMB
+    }
 
     Add-Row 'Storage Type' (Get-StorageTypeLabel)
     Add-Row 'Drive Model' $(if ($script:StorageModel) { $script:StorageModel } else { 'N/A' })
     Add-Row 'Drive Serial' $(if ($script:StorageSerial) { $script:StorageSerial } else { 'N/A' })
     Add-Row 'NAND Maker' $(if ($script:StorageNand) { $script:StorageNand } else { 'N/A (not exposed)' })
     Add-Row 'Drive Controller' $(if ($script:StorageController) { $script:StorageController } else { 'N/A' })
+    Add-Row 'Target' '/data/local/tmp'
+    if ($skipProbe) {
+        Add-Row 'Status' "Skipped: not enough free space for 64 MiB size probe (need at least 128 MiB free, have $([int]($availK / 1024)) MiB)"
+        Add-Note 'No probe or temporary file was created on the phone.'
+        $script:BenchStorageScore = ''
+        $script:BenchStorageMetric = ''
+        return
+    }
     Add-Row 'Test Size' (ConvertTo-MbSizeText $sizeMb)
     Add-Row 'Size Rule' $(if ($script:StorageSizeRule) { $script:StorageSizeRule } else { 'auto' })
     if ($script:StorageSizeProbe) { Add-Row 'Size Probe' $script:StorageSizeProbe }
-    Add-Row 'Target' '/data/local/tmp'
+    $needK = [int64]$sizeMb * 1024 + 524288
 
     if ($availK -lt $needK) {
         Add-Row 'Status' "Skipped: not enough free space on /data (need $([int]($needK / 1024)) MiB free, have $([int]($availK / 1024)) MiB)"
@@ -2012,7 +2081,8 @@ function Invoke-CpuStressTest {
         return
     }
 
-    $tempBefore = Get-Kv $script:DumpsysBattery 'temperature'
+    $preBatt = Invoke-AdbShell @('dumpsys', 'battery')
+    $tempBefore = Get-Kv $preBatt 'temperature'
     $tempBeforeC = 'N/A'
     if ($tempBefore -match '^-?\d+$') { $tempBeforeC = Format-Num ([double]$tempBefore / 10.0) '0.0' }
 
@@ -2029,20 +2099,25 @@ function Invoke-CpuStressTest {
 
     $postOut = Invoke-AndroidHashBench $algo $cores 64
     $postParts = $postOut -split '\|'
-    $postMbs = if ($postParts.Count -ge 1 -and $postParts[0] -match '^\d+$') { $postParts[0] } else { $preMbs }
-    if ([int]$postMbs -le 0) { $postMbs = $preMbs }
+    $postMbs = if ($postParts.Count -ge 1 -and $postParts[0] -match '^\d+$' -and [int]$postParts[0] -gt 0) { $postParts[0] } else { '' }
 
     Add-Row 'CPU Cores Used' "$cores"
     Add-Row 'Stress Duration' "$($script:StressSeconds) s all-core busy loops"
     Add-Row 'CPU Hash Benchmark' "$($algo.ToUpperInvariant()) across $cores cores ($cores x 64 MiB streaming)"
     Add-Row 'Throughput' "$preMbs MB/s hashed (total across $cores cores)"
-    Add-Row 'Before / After Stress' "$preMbs / $postMbs MB/s"
+    $postDisplay = if ($postMbs) { $postMbs } else { 'Failed' }
+    Add-Row 'Before / After Stress' "$preMbs / $postDisplay MB/s"
     $stability = 'N/A'
-    if ($preMbs -match '^\d+$' -and [int]$preMbs -gt 0 -and $postMbs -match '^\d+$') {
-        $pct = [int][Math]::Round([double]$postMbs / [double]$preMbs * 100)
-        if ($pct -lt 80) { $stability = "Throttled (after/before $pct%)" }
-        elseif ($pct -lt 90) { $stability = "Slight drop (after/before $pct%)" }
-        else { $stability = "Stable (after/before $pct%)" }
+    if ($preMbs -match '^\d+$' -and [int]$preMbs -gt 0) {
+        if ($postMbs -match '^\d+$' -and [int]$postMbs -gt 0) {
+            $pct = [int][Math]::Round([double]$postMbs / [double]$preMbs * 100)
+            if ($pct -lt 80) { $stability = "Throttled (after/before $pct%)" }
+            elseif ($pct -lt 90) { $stability = "Slight drop (after/before $pct%)" }
+            else { $stability = "Stable (after/before $pct%)" }
+        }
+        else {
+            $stability = 'N/A (post-stress benchmark failed)'
+        }
     }
     Add-Row 'Thermal Stability' $stability
     Add-Row 'Battery Temp Before/After' "$tempBeforeC C -> $tempAfterC C"
@@ -2197,7 +2272,7 @@ function Build-Text {
     }
 
     [void]$sb.AppendLine('')
-    [void]$sb.AppendLine("${dim}Generated by $($script:AppName) v$($script:AppVersion) - read-only ADB audit; no device changes; no telemetry.${reset}")
+    [void]$sb.AppendLine("${dim}Generated by $($script:AppName) v$($script:AppVersion) - audit read-only; benchmark temp files deleted; no telemetry.${reset}")
     [void]$sb.AppendLine("${dim}${bar}${reset}")
     return $sb.ToString()
 }
@@ -2263,6 +2338,7 @@ function Build-Json {
 function ConvertTo-CsvField {
     param([string]$Text)
     if ($null -eq $Text) { $Text = '' }
+    if ($Text -match '^[=+\-@\t\r]') { $Text = "'" + $Text }
     return '"' + ($Text -replace '"', '""') + '"'
 }
 
@@ -2355,7 +2431,7 @@ function Build-Html {
         [void]$sb.AppendLine('</section>')
     }
 
-    [void]$sb.AppendLine("<footer>Generated by $($script:AppName) v$($script:AppVersion) - no device changes; no telemetry; network only used if adb is auto-downloaded.</footer>")
+    [void]$sb.AppendLine("<footer>Generated by $($script:AppName) v$($script:AppVersion) - audit read-only; benchmark temp files deleted; no telemetry; network only used if adb is auto-downloaded.</footer>")
     [void]$sb.AppendLine('</div>')
     [void]$sb.AppendLine('</body>')
     [void]$sb.AppendLine('</html>')
@@ -2415,6 +2491,19 @@ function Write-Outputs {
 if ($Help) { Show-Usage; exit 0 }
 if ($Version) { Write-Output "$($script:AppName) $($script:AppVersion)"; exit 0 }
 
+# Validate -StorageSize whenever supplied, even in audit-only mode.
+if (-not [string]::IsNullOrWhiteSpace($StorageSize) -and $StorageSize.Trim() -ine 'auto') {
+    $script:StorageSizeAuto = $false
+    $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
+    if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
+        Fail '-StorageSize must be between 64 MiB and 16384 MiB'
+    }
+}
+else {
+    $script:StorageSizeAuto = $true
+    $script:StorageTestMB = 0
+}
+
 if ($StorageTest -or $RamTest -or $StressTest -or $Benchmark) {
     $script:BenchMode = $true
     if ($Benchmark) {
@@ -2427,34 +2516,12 @@ if ($StorageTest -or $RamTest -or $StressTest -or $Benchmark) {
         $script:DoRamTest = [bool]$RamTest
         $script:DoCpuTest = [bool]$StressTest
     }
-    if ([string]::IsNullOrWhiteSpace($StorageSize) -or $StorageSize -ieq 'auto') {
-        $script:StorageSizeAuto = $true
-        $script:StorageTestMB = 0
-    }
-    else {
-        $script:StorageSizeAuto = $false
-        $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
-        if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
-            Fail '-StorageSize must be between 64 MiB and 16384 MiB'
-        }
-    }
     $script:StressSeconds = $StressSeconds
 }
 elseif ($Deep -and -not $NoBenchmark) {
     $script:DoStorageTest = $true
     $script:DoRamTest = $true
     $script:DoCpuTest = $true
-    if ([string]::IsNullOrWhiteSpace($StorageSize) -or $StorageSize -ieq 'auto') {
-        $script:StorageSizeAuto = $true
-        $script:StorageTestMB = 0
-    }
-    else {
-        $script:StorageSizeAuto = $false
-        $script:StorageTestMB = Convert-StorageSizeToMB $StorageSize
-        if ($script:StorageTestMB -lt 64 -or $script:StorageTestMB -gt 16384) {
-            Fail '-StorageSize must be between 64 MiB and 16384 MiB'
-        }
-    }
     $script:StressSeconds = $StressSeconds
 }
 

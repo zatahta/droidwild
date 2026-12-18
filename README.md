@@ -23,14 +23,14 @@ Connect an Android phone with USB debugging enabled, run `dw` (or `./droidwild.z
   - Windows: download Android SDK Platform Tools, unzip, add the folder to `PATH` (or set `DROIDWILD_ADB=C:\platform-tools\adb.exe`)
   - Linux: `sudo apt install android-tools-adb`
 - **Android device** connected by USB (or reachable over wireless ADB after `adb connect <ip>:<port>`), with **Developer options → USB debugging** enabled and the RSA prompt accepted.
-- **Host scripts:** `droidwild.zsh` for macOS/Linux (built-in zsh), `droidwild.ps1` for Windows PowerShell 5.1 / PowerShell 7+ (also runs on macOS/Linux with `pwsh`).
+- **Host scripts:** `droidwild.zsh` for macOS/Linux (built-in zsh plus system `perl`, standard on macOS/Linux, used for JSON/HTML escaping, redaction and command timeouts — checked at startup), `droidwild.ps1` for Windows PowerShell 5.1 / PowerShell 7+ (also runs on macOS/Linux with `pwsh`).
 - **No root** on the phone required. Values Android does not expose to shell users are shown as `N/A` (not faked).
 
 ## Install short command `dw`
 
 **macOS / Linux:**
 
-Fresh Mac/Linux machine with no repo downloaded — one-line install (downloads `droidwild.zsh` and adds `dw` to PATH; `adb` is auto-downloaded on first run if missing):
+Fresh Mac/Linux machine with no repo downloaded — one-line install (downloads `droidwild.zsh` over HTTPS, verifies it against `SHA256SUMS`, and adds `dw` to PATH; `adb` is auto-downloaded on first run if missing):
 
 ```zsh
 curl -fsSL https://raw.githubusercontent.com/zatahta/droidwild/main/install.sh | zsh
@@ -57,10 +57,10 @@ Or run directly without installing: `./droidwild.zsh` with the same options.
 
 **Windows (PowerShell):**
 
-Fresh Windows machine with no repo downloaded — one-line install (downloads `droidwild.ps1` + `dw.cmd`, adds `dw` to PATH, and auto-downloads Android Platform Tools `adb` into the install folder if no `adb` is found):
+Fresh Windows machine with no repo downloaded — one-line install (downloads `droidwild.ps1` + `SHA256SUMS` over HTTPS, verifies the checksum, installs `dw.cmd`, adds `dw` to PATH, and auto-downloads Android Platform Tools `adb` into the install folder if no `adb` is found):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; $p=Join-Path $env:TEMP 'droidwild-install.ps1'; iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p -UseBasicParsing; & powershell -ExecutionPolicy Bypass -File $p"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP 'droidwild-install.ps1'; iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p -UseBasicParsing; & powershell -ExecutionPolicy Bypass -File $p"
 ```
 
 Then open a **NEW** terminal and run:
@@ -125,7 +125,7 @@ If `adb` is missing, **droidwild downloads Android Platform Tools automatically*
 | `-NoColor` / `-Color` | Disable or force ANSI colors (also honors `NO_COLOR`). |
 | `-Help` / `-Version` | Help / version. |
 
-Both scripts accept `DROIDWILD_ADB` env var to point at a custom `adb` binary, and `DROIDWILD_TIMEOUT` (zsh) for per-command timeout seconds (default 20). If `adb` is not installed, the installer and the scripts automatically download Android Platform Tools from Google's official URL (`https://dl.google.com/android/repository/platform-tools-latest-<os>.zip`) into a per-user folder and use it — no manual setup required.
+Both scripts accept `DROIDWILD_ADB` env var to point at a custom `adb` binary, and `DROIDWILD_TIMEOUT` (zsh) for per-command timeout seconds (default 20). Remote installers require HTTPS (reject plaintext `http://`) and verify downloaded scripts against `SHA256SUMS`; `-Uninstall` only removes known droidwild files and leaves unexpected files in the install folder untouched. If `adb` is not installed, the installer and the scripts automatically download Android Platform Tools from Google's official URL (`https://dl.google.com/android/repository/platform-tools-latest-<os>.zip`) into a per-user folder and use it — no manual setup required.
 
 ### Exit codes
 
@@ -182,7 +182,7 @@ Other useful checks to learn more about hardware condition: `dw --deep` (bootloa
 - **No telemetry.** The only network access is the one-time automatic download of Android Platform Tools (`adb`) from Google's official URL when `adb` is missing; the audit itself makes no network requests. ADB communicates with the connected device over USB or your local network if you set up wireless ADB.
 - **Sensitive IDs not queried:** IMEI/MEID, phone number, Google account, SMS/call logs, contacts, app data. Android restricts IMEI to privileged/system apps anyway.
 - **Not available without root / sign-in:** crash/ANR stability logs, Play Protect scan state, FRP/Google account state, exact battery cycle count on builds that don't expose it, hardware lens/sensor function tests. droidwild says `N/A` and tells you what to verify on-device instead of inventing data.
-- **`-Redact` / `--redact`** applies retroactively to every report record and to the header device serial before rendering terminal and all exported files. Mask tokens: `[REDACTED]`, `[REDACTED-UUID]`, `[REDACTED-MAC]`, `[REDACTED-IP]`. Review shared reports anyway; app package names and model/firmware versions are not personal but remain visible.
+- **`-Redact` / `--redact`** applies retroactively to every report record and to the header device serial before rendering terminal and all exported files. Terms are replaced word-bounded with `[REDACTED]`, generic factory names (e.g. `Pixel 7`, `user`, `admin`) are preserved, UUIDs use `[REDACTED-UUID]`, MACs `[REDACTED-MAC]`, and IPv4/IPv6 (including `::ffff:` mapped addresses) use `[REDACTED-IP]` while 4-part version/model fields stay intact. CSV exports neutralize spreadsheet formula prefixes. Review shared reports anyway; app package names and model/firmware versions are not personal but remain visible.
 
 ## Sections
 

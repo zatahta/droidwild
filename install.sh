@@ -9,10 +9,36 @@ set -e
 
 emulate -L zsh
 
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  else
+    return 1
+  fi
+}
+
 script_path="${0:A}"
 src="${script_path:h}/droidwild.zsh"
+tmp_script=""
+tmp_sums=""
+cleanup_install_tmp() {
+  [[ -n "$tmp_script" ]] && rm -f -- "$tmp_script" 2>/dev/null
+  [[ -n "$tmp_sums" ]] && rm -f -- "$tmp_sums" 2>/dev/null
+}
+
 if [[ "${script_path:t}" != "install.sh" || ! -f "$src" ]]; then
-  data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/droidwild"
+  data_root="${XDG_DATA_HOME:-$HOME/.local/share}"
+  if [[ -n "${XDG_DATA_HOME:-}" && "$XDG_DATA_HOME" != /* ]]; then
+    data_root="$PWD/$XDG_DATA_HOME"
+  fi
+  data_dir="${data_root}/droidwild"
+  base_url="${DROIDWILD_BASE_URL:-https://raw.githubusercontent.com/zatahta/droidwild/main}"
+  case "$base_url" in
+    https://*) ;;
+    *) print -u2 -- "install.sh: refusing non-HTTPS base URL: $base_url"; exit 1 ;;
+  esac
   if ! mkdir -p -- "$data_dir" 2>/dev/null; then
     print -u2 -- "install.sh: could not create $data_dir"
     exit 1
@@ -21,15 +47,35 @@ if [[ "${script_path:t}" != "install.sh" || ! -f "$src" ]]; then
     print -u2 -- "install.sh: droidwild.zsh not found locally and curl is unavailable for download."
     exit 1
   fi
+  if ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; then
+    print -u2 -- "install.sh: shasum or sha256sum is required to verify the download."
+    exit 1
+  fi
+  tmp_script="$(mktemp "$data_dir/droidwild.zsh.XXXXXX")" || { print -u2 -- "install.sh: could not create temp file in $data_dir"; exit 1; }
+  tmp_sums="$(mktemp "$data_dir/droidwild-sums.XXXXXX")" || { cleanup_install_tmp; print -u2 -- "install.sh: could not create temp file in $data_dir"; exit 1; }
+  trap cleanup_install_tmp EXIT INT TERM
   print -r -- "Downloading droidwild.zsh from GitHub..."
-  if ! curl -fsSL --retry 3 -o "$data_dir/droidwild.zsh.tmp" "https://raw.githubusercontent.com/zatahta/droidwild/main/droidwild.zsh"; then
-    rm -f -- "$data_dir/droidwild.zsh.tmp" 2>/dev/null
+  if ! curl -fsSL --retry 3 -o "$tmp_script" "$base_url/droidwild.zsh"; then
     print -u2 -- "install.sh: failed to download droidwild.zsh. Check internet access and retry."
     exit 1
   fi
-  mv -f -- "$data_dir/droidwild.zsh.tmp" "$data_dir/droidwild.zsh"
+  if ! curl -fsSL --retry 3 -o "$tmp_sums" "$base_url/SHA256SUMS"; then
+    print -u2 -- "install.sh: failed to download SHA256SUMS for verification."
+    exit 1
+  fi
+  expected_hash="$(awk '$2=="droidwild.zsh" || $2=="*droidwild.zsh" {print tolower($1); exit}' "$tmp_sums")"
+  actual_hash="$(sha256_of "$tmp_script" || true)"
+  if [[ ! "$expected_hash" =~ '^[0-9a-f]{64}$' || "$actual_hash" != "$expected_hash" ]]; then
+    print -u2 -- "install.sh: SHA-256 verification failed for droidwild.zsh."
+    exit 1
+  fi
+  mv -f -- "$tmp_script" "$data_dir/droidwild.zsh"
+  tmp_script=""
+  rm -f -- "$tmp_sums" 2>/dev/null
+  tmp_sums=""
   src="$data_dir/droidwild.zsh"
 fi
+trap - EXIT INT TERM
 chmod +x "$src"
 
 choose_dir() {
