@@ -142,6 +142,7 @@ jobs:
           pwsh -NoLogo -NoProfile -File ./droidwild.ps1 -StorageSize 999999999999 -NoColor *> $null
           if ($LASTEXITCODE -ne 1) { throw "invalid StorageSize exit code was $LASTEXITCODE, expected 1" }
           Write-Host "PowerShell exit codes OK"
+          exit 0
 
       - name: Upload reports
         uses: actions/upload-artifact@v4
