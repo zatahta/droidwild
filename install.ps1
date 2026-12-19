@@ -26,7 +26,12 @@
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP 'droidwild-install.ps1'; iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p -UseBasicParsing; & powershell -ExecutionPolicy Bypass -File $p"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $p = Join-Path $env:TEMP 'droidwild-install.ps1'
+    Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p
+    powershell -NoProfile -ExecutionPolicy Bypass -File $p
+    $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')
+    dw -Deep
 #>
 [CmdletBinding()]
 param(
@@ -233,9 +238,26 @@ else {
     Write-Host "Already on user PATH: $InstallDir"
 }
 
+# Make dw available immediately in this PowerShell process/session too.
+try {
+    $procPath = [Environment]::GetEnvironmentVariable('Path', 'Process')
+    if ([string]::IsNullOrWhiteSpace($procPath)) { $procPath = '' }
+    $procHasDir = $false
+    foreach ($pe in @($procPath -split ';')) {
+        if ($pe -and ($pe.TrimEnd('\') -ieq $InstallDir.TrimEnd('\'))) { $procHasDir = $true; break }
+    }
+    if (-not $procHasDir) {
+        $newProcPath = if ($procPath) { $procPath.TrimEnd(';') + ';' + $InstallDir } else { $InstallDir }
+        [Environment]::SetEnvironmentVariable('Path', $newProcPath, 'Process')
+    }
+}
+catch { }
+
 Write-Host ''
 Write-Host "droidwild installed to $InstallDir"
-Write-Host 'Open a NEW Command Prompt or PowerShell window and type: dw'
+Write-Host 'Open a NEW terminal window and type: dw'
+Write-Host 'Or in your CURRENT PowerShell window, refresh PATH and run dw with:'
+Write-Host '  $env:Path = [Environment]::GetEnvironmentVariable("Path","User") + ";" + [Environment]::GetEnvironmentVariable("Path","Machine"); dw -Deep'
 Write-Host ''
 Write-Host 'Examples:'
 Write-Host '  dw'

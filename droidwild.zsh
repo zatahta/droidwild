@@ -12,7 +12,7 @@
 emulate -L zsh
 zmodload zsh/datetime 2>/dev/null
 
-VERSION="1.2.1"
+VERSION="1.2.2"
 APP_NAME="droidwild"
 
 # ---------------------------------------------------------------------------

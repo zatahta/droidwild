@@ -2,6 +2,12 @@
 
 All notable changes to droidwild are documented here.
 
+## [1.2.2] - 2026-12-19
+
+### Fixed
+- Windows PowerShell install no longer leaves `dw` unavailable in the current window: `install.ps1` now adds the install directory to the current process PATH as well as the user PATH, and the Windows one-line install instructions refresh the parent PowerShell session's PATH and launch `dw -Deep` automatically.
+- Installer output now prints the exact one-line PATH-refresh command for existing PowerShell windows.
+
 ## [1.2.1] - 2026-12-19
 
 ### Fixed

@@ -59,11 +59,20 @@ Or run directly without installing: `./droidwild.zsh` with the same options.
 
 Fresh Windows machine with no repo downloaded — one-line install (downloads `droidwild.ps1` + `SHA256SUMS` over HTTPS, verifies the checksum, installs `dw.cmd`, adds `dw` to PATH, and auto-downloads Android Platform Tools `adb` into the install folder if no `adb` is found):
 
+Paste this into **PowerShell** (Windows PowerShell 5.1 or PowerShell 7). It refreshes PATH in the current window automatically and starts `dw -Deep`; no new terminal window is required:
+
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP 'droidwild-install.ps1'; iwr 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p -UseBasicParsing; & powershell -ExecutionPolicy Bypass -File $p"
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$p = Join-Path $env:TEMP 'droidwild-install.ps1'
+Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/zatahta/droidwild/main/install.ps1' -OutFile $p
+powershell -NoProfile -ExecutionPolicy Bypass -File $p
+$env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')
+dw -Deep
 ```
 
-Then open a **NEW** terminal and run:
+The installer also updates the current PowerShell process PATH. If you use a separate installer window, the line starting with `$env:Path = ...` above is the one-command fix for an older window.
+
+Then run (or reopen a new terminal if using Command Prompt):
 
 ```powershell
 dw

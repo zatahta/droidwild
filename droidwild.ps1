@@ -33,7 +33,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '1.2.1'
+$script:AppVersion = '1.2.2'
 $script:AppName = 'droidwild'
 $script:ColorOn = $false
 $script:Adb = ''
